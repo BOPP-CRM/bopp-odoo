@@ -10,11 +10,16 @@ from ....util.request import json_response
 BROADCAST_CONTENT_FIELDS = (
     "name",
     "dry_run",
+    "send_line",
     "message_type",
     "message_text",
     "flex_payload",
     "attach_image_url",
     "include_coupon",
+    "include_points",
+    "point_value",
+    "point_note",
+    "require_line_user_id",
 )
 BROADCAST_SEGMENT_FIELDS = (
     "seg_gender",
@@ -24,7 +29,29 @@ BROADCAST_SEGMENT_FIELDS = (
     "seg_signup_to",
     "seg_email_verified",
     "seg_phone_verified",
+    "seg_birth_month",
+    "seg_last_active_from",
+    "seg_last_active_to",
+    "seg_inactive_days",
+    "seg_points_min",
+    "seg_points_max",
 )
+# Friendly filter aliases accepted under payload["filters"] (or top-level).
+FILTER_ALIAS_MAP = {
+    "gender": "seg_gender",
+    "age_min": "seg_age_min",
+    "age_max": "seg_age_max",
+    "signup_from": "seg_signup_from",
+    "signup_to": "seg_signup_to",
+    "email_verified": "seg_email_verified",
+    "phone_verified": "seg_phone_verified",
+    "birth_month": "seg_birth_month",
+    "last_active_from": "seg_last_active_from",
+    "last_active_to": "seg_last_active_to",
+    "inactive_days": "seg_inactive_days",
+    "points_min": "seg_points_min",
+    "points_max": "seg_points_max",
+}
 BIRTHDAY_REWARD_FIELDS = (
     "name",
     "min_membership_days",
@@ -94,15 +121,21 @@ class PortalBroadcastsController(http.Controller):
         portal_user, auth_error = get_portal_admin_from_request()
         if auth_error:
             return auth_error
-        payload = self._parse_json_payload()
         partner = portal_user.crm_partner_id.sudo()
+        gate_error = self._broadcast_token_gate(partner)
+        if gate_error:
+            return gate_error
 
+        payload = self._parse_json_payload()
         try:
-            vals = self._broadcast_vals_from_payload(partner, payload, require_name=False)
+            vals, points_filter = self._broadcast_vals_from_payload(partner, payload, require_name=False)
         except ValidationError as error:
             return json_response({"error": "validation_error", "message": str(error)}, status=400)
 
-        draft = request.env["partner.broadcast"].sudo().new(vals)
+        broadcast_model = request.env["partner.broadcast"].sudo()
+        if points_filter:
+            broadcast_model = broadcast_model.with_context(broadcast_points_filter=True)
+        draft = broadcast_model.new(vals)
         preview = draft.preview_audience()
 
         coupon_pool = False
@@ -117,6 +150,8 @@ class PortalBroadcastsController(http.Controller):
             "count": preview["count"],
             "sample": preview["sample"],
             "coupon_pool": coupon_pool,
+            "last_active_definition": preview.get("last_active_definition"),
+            "can_broadcast": True,
         })
 
     @http.route("/api/portal/broadcasts", type="http", auth="public", methods=["POST"], csrf=False, cors="*")
@@ -124,12 +159,20 @@ class PortalBroadcastsController(http.Controller):
         portal_user, auth_error = get_portal_admin_from_request()
         if auth_error:
             return auth_error
-        payload = self._parse_json_payload()
         partner = portal_user.crm_partner_id.sudo()
+        gate_error = self._broadcast_token_gate(partner)
+        if gate_error:
+            return gate_error
 
+        payload = self._parse_json_payload()
         try:
-            vals = self._broadcast_vals_from_payload(partner, payload, require_name=True)
-            broadcast = request.env["partner.broadcast"].sudo().start_broadcast_for_partner(partner, vals)
+            vals, points_filter = self._broadcast_vals_from_payload(partner, payload, require_name=True)
+            broadcast_model = request.env["partner.broadcast"].sudo()
+            if points_filter:
+                broadcast_model = broadcast_model.with_context(broadcast_points_filter=True)
+            broadcast = broadcast_model.start_broadcast_for_partner(
+                partner, vals, portal_user=portal_user
+            )
         except ValidationError as error:
             request.env.cr.rollback()
             return json_response({"error": "validation_error", "message": str(error)}, status=400)
@@ -156,6 +199,7 @@ class PortalBroadcastsController(http.Controller):
         return json_response({
             "broadcasts": [b.serialize_for_portal() for b in broadcasts],
             "total": model.search_count(domain),
+            "can_broadcast": partner.has_line_channel_access_token(),
         })
 
     @http.route("/api/portal/broadcasts/active", type="http", auth="public", methods=["GET"], csrf=False, cors="*")
@@ -166,6 +210,7 @@ class PortalBroadcastsController(http.Controller):
         partner = portal_user.crm_partner_id.sudo()
         return json_response({
             "broadcast": request.env["partner.broadcast"].sudo().get_active_broadcast_for_partner(partner),
+            "can_broadcast": partner.has_line_channel_access_token(),
         })
 
     @http.route("/api/portal/broadcasts/<int:broadcast_id>", type="http", auth="public", methods=["GET"], csrf=False, cors="*")
@@ -285,15 +330,63 @@ class PortalBroadcastsController(http.Controller):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    def _broadcast_token_gate(self, partner):
+        if partner.has_line_channel_access_token():
+            return None
+        return json_response(
+            {
+                "error": "line_channel_access_token_required",
+                "message": "ยังไม่ได้ตั้งค่า Channel Access Token ของ LINE กรุณาเชื่อมต่อก่อนใช้ Broadcast",
+                "can_broadcast": False,
+                "has_line_channel_access_token": False,
+            },
+            status=403,
+        )
+
     def _broadcast_vals_from_payload(self, partner, payload, require_name):
+        payload = dict(payload or {})
+        filters = payload.get("filters") if isinstance(payload.get("filters"), dict) else {}
+
+        # Merge friendly filter aliases into seg_* fields (filters object wins over top-level).
+        for alias, field_name in FILTER_ALIAS_MAP.items():
+            if alias in filters:
+                payload[field_name] = filters[alias]
+            elif alias in payload and field_name not in payload:
+                payload[field_name] = payload[alias]
+
+        # tier_ids / member_ids aliases
+        if "tier_ids" in filters:
+            payload["seg_tier_ids"] = filters["tier_ids"]
+        elif "tier_ids" in payload and "seg_tier_ids" not in payload:
+            payload["seg_tier_ids"] = payload["tier_ids"]
+
+        if "member_ids" in filters:
+            payload["member_ids"] = filters["member_ids"]
+        if "member_id" in filters and "member_ids" not in payload and "member_ids" not in filters:
+            payload["member_ids"] = [filters["member_id"]]
+        if "member_id" in payload and "member_ids" not in payload:
+            payload["member_ids"] = [payload["member_id"]]
+
+        # Filter currency lives under filters.points_currency_id (not the reward point_currency_id).
+        if "points_currency_id" in filters:
+            payload["points_filter_currency_id"] = filters["points_currency_id"]
+        if "points_filter_currency_id" in filters:
+            payload["points_filter_currency_id"] = filters["points_filter_currency_id"]
+
         vals = {field: payload[field] for field in BROADCAST_CONTENT_FIELDS if field in payload}
         vals.update({field: payload[field] for field in BROADCAST_SEGMENT_FIELDS if field in payload})
         vals["partner_id"] = partner.id
 
-        for bool_field in ("include_coupon", "dry_run"):
+        for bool_field in ("include_coupon", "include_points", "dry_run", "send_line", "require_line_user_id"):
             if bool_field in vals:
                 vals[bool_field] = bool(vals[bool_field])
-        for int_field in ("seg_age_min", "seg_age_max"):
+
+        for int_field in (
+            "seg_age_min",
+            "seg_age_max",
+            "seg_birth_month",
+            "seg_inactive_days",
+        ):
             if vals.get(int_field) in (None, ""):
                 vals.pop(int_field, None)
             elif int_field in vals:
@@ -302,8 +395,37 @@ class PortalBroadcastsController(http.Controller):
                     raise ValidationError(f"{int_field} ต้องเป็นตัวเลข")
                 vals[int_field] = parsed
 
+        for float_field in ("point_value", "seg_points_min", "seg_points_max"):
+            if float_field in vals and vals[float_field] not in (None, ""):
+                try:
+                    vals[float_field] = float(vals[float_field])
+                except (TypeError, ValueError) as error:
+                    raise ValidationError(f"{float_field} ต้องเป็นตัวเลข") from error
+
+        points_filter = (
+            "seg_points_min" in vals
+            or "seg_points_max" in vals
+            or "points_filter_currency_id" in payload
+            or ("points_currency_id" in filters)
+        )
+
         if require_name and not (vals.get("name") or "").strip():
             raise ValidationError("กรุณาระบุชื่อ Broadcast")
+
+        # Default message_type for portal: bubble builder when bubble config is provided.
+        bubble = payload.get("bubble")
+        if bubble is not None:
+            if not isinstance(bubble, dict):
+                raise ValidationError("bubble ต้องเป็น object")
+            vals["bubble_config"] = json.dumps(bubble, ensure_ascii=False)
+            vals.setdefault("message_type", "bubble")
+            if not vals.get("message_text") and bubble.get("alt_text"):
+                vals["message_text"] = bubble.get("alt_text")
+
+        message_type = (vals.get("message_type") or payload.get("message_type") or "text").strip()
+        if message_type not in ("text", "flex", "bubble"):
+            raise ValidationError("message_type ต้องเป็น text, flex หรือ bubble")
+        vals["message_type"] = message_type
 
         if payload.get("coupon_id"):
             coupon = request.env["partner.coupon"].sudo().search([
@@ -313,20 +435,86 @@ class PortalBroadcastsController(http.Controller):
             if not coupon:
                 raise ValidationError("ไม่พบคูปองดังกล่าว")
             vals["coupon_id"] = coupon.id
+            vals.setdefault("include_coupon", True)
+
+        reward = payload.get("reward") if isinstance(payload.get("reward"), dict) else {}
+        reward_type = (reward.get("type") or "").strip().lower()
+        if reward_type == "coupon":
+            vals["include_coupon"] = True
+            vals["include_points"] = False
+            coupon_id = reward.get("coupon_id") or payload.get("coupon_id")
+            coupon = request.env["partner.coupon"].sudo().search([
+                ("id", "=", self._parse_int(coupon_id)),
+                ("partner_id", "=", partner.id),
+            ], limit=1)
+            if not coupon:
+                raise ValidationError("ไม่พบคูปองดังกล่าว")
+            vals["coupon_id"] = coupon.id
+        elif reward_type == "points":
+            vals["include_points"] = True
+            vals["include_coupon"] = False
+            vals["point_value"] = float(reward.get("value") or reward.get("point_value") or vals.get("point_value") or 0)
+            vals["point_note"] = reward.get("note") or vals.get("point_note") or False
+            currency_id = reward.get("currency_id") or payload.get("point_currency_id")
+            currency = request.env["crm.partner.currency"].sudo().search([
+                ("id", "=", self._parse_int(currency_id)),
+                ("partner_id", "=", partner.id),
+            ], limit=1)
+            if not currency:
+                raise ValidationError("ไม่พบสกุลเงินพอยต์ดังกล่าว")
+            vals["point_currency_id"] = currency.id
+
+        if payload.get("point_currency_id") and vals.get("include_points"):
+            currency = request.env["crm.partner.currency"].sudo().search([
+                ("id", "=", self._parse_int(payload.get("point_currency_id"))),
+                ("partner_id", "=", partner.id),
+            ], limit=1)
+            if not currency:
+                raise ValidationError("ไม่พบสกุลเงินพอยต์ดังกล่าว")
+            vals["point_currency_id"] = currency.id
+
+        if payload.get("points_filter_currency_id"):
+            currency = request.env["crm.partner.currency"].sudo().search([
+                ("id", "=", self._parse_int(payload.get("points_filter_currency_id"))),
+                ("partner_id", "=", partner.id),
+            ], limit=1)
+            if not currency:
+                raise ValidationError("ไม่พบสกุลเงินที่ใช้กรองพอยต์")
+            vals["seg_points_currency_id"] = currency.id
+            points_filter = True
 
         tier_ids = payload.get("seg_tier_ids")
         if tier_ids:
             if not isinstance(tier_ids, list):
-                raise ValidationError("seg_tier_ids ต้องเป็น array")
+                raise ValidationError("seg_tier_ids / tier_ids ต้องเป็น array")
+            parsed_tier_ids = [self._parse_int(t) for t in tier_ids]
+            if any(t is None for t in parsed_tier_ids):
+                raise ValidationError("tier_ids ต้องเป็นตัวเลข")
             tiers = request.env["partner.tier"].sudo().search([
-                ("id", "in", [self._parse_int(t) for t in tier_ids]),
+                ("id", "in", parsed_tier_ids),
                 ("partner_id", "=", partner.id),
             ])
-            if len(tiers) != len(tier_ids):
+            if len(tiers) != len(set(parsed_tier_ids)):
                 raise ValidationError("มี Tier ที่ไม่อยู่ภายใต้ Partner นี้")
             vals["seg_tier_ids"] = [(6, 0, tiers.ids)]
 
-        return vals
+        member_ids = payload.get("member_ids")
+        if member_ids is not None:
+            if not isinstance(member_ids, list):
+                raise ValidationError("member_ids ต้องเป็น array")
+            parsed_member_ids = [self._parse_int(m) for m in member_ids]
+            if any(m is None for m in parsed_member_ids):
+                raise ValidationError("member_ids ต้องเป็นตัวเลข")
+            members = request.env["crm.user"].sudo().search([
+                ("id", "in", parsed_member_ids),
+                ("partner_id", "=", partner.id),
+                ("active", "=", True),
+            ])
+            if len(members) != len(set(parsed_member_ids)):
+                raise ValidationError("มีสมาชิกที่ไม่อยู่ภายใต้ Partner นี้หรือไม่ Active")
+            vals["seg_member_ids"] = [(6, 0, members.ids)]
+
+        return vals, points_filter
 
     def _parse_json_payload(self):
         try:

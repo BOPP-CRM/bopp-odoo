@@ -45,9 +45,15 @@ class PartnerLineMessaging(models.Model):
                 "ยังไม่ได้เชื่อมต่อ LINE Messaging API กรุณาตั้งค่า Channel Access Token ก่อน"
             )
 
+    def has_line_channel_access_token(self):
+        """True when a non-empty Channel Access Token is configured (Portal menu gate)."""
+        self.ensure_one()
+        return bool((self.partner_line_channel_access_token or "").strip())
+
     def _is_line_messaging_ready_safe(self):
         self.ensure_one()
-        return bool(self.line_messaging_enabled and (self.partner_line_channel_access_token or "").strip())
+        # Sending still requires the messaging toggle to be enabled in addition to a token.
+        return bool(self.line_messaging_enabled and self.has_line_channel_access_token())
 
     def _line_messaging_headers(self):
         self.ensure_one()
@@ -210,14 +216,28 @@ class PartnerLineMessaging(models.Model):
     def serialize_line_messaging_status(self):
         self.ensure_one()
         token = (self.partner_line_channel_access_token or "").strip()
+        has_token = bool(token)
         return {
             "enabled": bool(self.line_messaging_enabled),
-            "configured": bool(token),
+            "configured": has_token,
+            "has_line_channel_access_token": has_token,
+            "can_broadcast": has_token,
             "bot_basic_id": self.line_messaging_bot_basic_id or None,
             "verified_at": (
                 fields.Datetime.to_string(self.line_messaging_verified_at)
                 if self.line_messaging_verified_at
                 else False
             ),
+            # Never return the raw token — only a short mask for UI confirmation.
             "token_masked": f"...{token[-4:]}" if len(token) >= 4 else bool(token),
+        }
+
+    def serialize_portal_broadcast_flags(self):
+        """Minimal partner flags for /api/portal/me and login (never includes the token)."""
+        self.ensure_one()
+        has_token = self.has_line_channel_access_token()
+        return {
+            "has_line_channel_access_token": has_token,
+            "can_broadcast": has_token,
+            "line_messaging_enabled": bool(self.line_messaging_enabled),
         }

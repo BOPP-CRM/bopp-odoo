@@ -63,6 +63,14 @@ class UserPoint(models.Model):
         readonly=True,
         ondelete="set null",
     )
+    broadcast_id = fields.Many2one(
+        "partner.broadcast",
+        string="Broadcast",
+        readonly=True,
+        ondelete="set null",
+        index=True,
+        help="Set when this point ledger row was granted by a partner broadcast.",
+    )
 
     @api.constrains("currency_id", "user_id")
     def _check_currency_partner(self):

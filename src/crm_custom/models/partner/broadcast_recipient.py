@@ -53,6 +53,23 @@ class PartnerBroadcastRecipient(models.Model):
         ondelete="set null",
         readonly=True,
     )
+    point_status = fields.Selection(
+        [
+            ("skipped", "Skipped"),
+            ("pending", "Pending"),
+            ("granted", "Granted"),
+            ("error", "Error"),
+        ],
+        string="Point Status",
+        default="skipped",
+        required=True,
+    )
+    user_point_id = fields.Many2one(
+        "crm.user.point",
+        string="Granted Point",
+        ondelete="set null",
+        readonly=True,
+    )
     line_status = fields.Selection(
         [
             ("pending", "Pending"),
@@ -75,6 +92,8 @@ class PartnerBroadcastRecipient(models.Model):
             "line_user_id": self.line_user_id or False,
             "coupon_status": self.coupon_status,
             "coupon_code": self.user_coupon_id.code if self.user_coupon_id else False,
+            "point_status": self.point_status,
+            "point_value": self.user_point_id.value if self.user_point_id else False,
             "line_status": self.line_status,
             "line_error": self.line_error or False,
         }
