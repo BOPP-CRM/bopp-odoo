@@ -1,7 +1,10 @@
 import re
 import os
+
 from odoo import api, fields, models
 from odoo.exceptions import ValidationError
+
+from ....util.s3 import prepare_broadcast_hero_image
 
 HEX_COLOR_PATTERN = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -206,7 +209,23 @@ class Inventory(models.Model):
                 "max_width": 1920,
                 "max_height": 1920,
             },
+            # Broadcast Flex hero (LINE Flex prefers ~1040px-wide HTTPS JPEG/PNG).
+            "broadcast_hero": {
+                "max_width": 1920,
+                "max_height": 1920,
+                "folder": "partner/broadcast_hero",
+            },
         }
+
+    def upload_broadcast_hero_image(self, image_data):
+        """Upload a public HTTPS hero image for LINE Flex Broadcast bubbles.
+
+        Validates type/size (JPEG/PNG/WEBP, <= 5 MB), converts WEBP to JPEG/PNG,
+        stores via the shared S3 helper, and returns the public URL.
+        """
+        self.ensure_one()
+        prepared = prepare_broadcast_hero_image(image_data)
+        return self._upload_image_field("broadcast_hero", prepared)
 
     @api.depends("logo")
     def _compute_logo_file(self):

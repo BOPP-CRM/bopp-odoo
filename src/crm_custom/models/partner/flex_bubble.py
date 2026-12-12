@@ -60,6 +60,34 @@ def build_reward_highlight(coupon=None, point_value=None, point_currency_name=No
     return ""
 
 
+def apply_default_reward_cta(config, default_cta):
+    """Fill empty cta_url / cta_label from a partner default_cta dict (non-destructive).
+
+    Manual overrides win: if the admin already set cta_url (or button_url), leave both
+    CTA fields alone. If only the URL is missing, populate URL and fill label when empty.
+    """
+    if not isinstance(config, dict):
+        return config
+    if not isinstance(default_cta, dict):
+        return config
+
+    default_url = _clean(default_cta.get("cta_url"))
+    default_label = _clean(default_cta.get("cta_label"))
+    if not default_url:
+        return config
+
+    merged = dict(config)
+    existing_url = _clean(merged.get("cta_url") or merged.get("button_url"))
+    existing_label = _clean(merged.get("cta_label") or merged.get("button_label"))
+    if existing_url:
+        return merged
+
+    merged["cta_url"] = default_url
+    if not existing_label and default_label:
+        merged["cta_label"] = default_label
+    return merged
+
+
 def build_flex_bubble(config, reward_text=None, fallback_hero_url=None):
     """Return a LINE Flex bubble dict from structured admin fields.
 

@@ -1,4 +1,7 @@
+import base64
+import io
 import json
+import os
 import secrets
 from datetime import timedelta
 from unittest.mock import patch
@@ -6,10 +9,16 @@ from unittest.mock import patch
 from odoo import fields
 from odoo.exceptions import ValidationError
 from odoo.tests.common import TransactionCase, tagged
+from PIL import Image
 
 from odoo.addons.crm_custom.models.partner.flex_bubble import (
+    apply_default_reward_cta,
     build_flex_bubble,
     bubble_config_to_flex_payload,
+)
+from odoo.addons.crm_custom.models.partner.line_messaging import (
+    DEFAULT_COUPON_CTA_LABEL,
+    DEFAULT_POINTS_CTA_LABEL,
 )
 
 
@@ -122,6 +131,44 @@ class TestPortalBroadcast(TransactionCase):
                     "seg_member_ids": [(6, 0, self.alice.ids)],
                 },
             )
+
+    def test_token_alone_allows_line_broadcast_without_messaging_toggle(self):
+        """Channel Access Token is the source of truth — do not require line_messaging_enabled."""
+        self.partner.line_messaging_enabled = False
+        self.assertTrue(self.partner.has_line_channel_access_token())
+        self.assertTrue(self.partner._is_line_messaging_ready_safe())
+        self.assertTrue(self.partner.serialize_portal_broadcast_flags()["can_broadcast"])
+        # Ready check must not raise when only the toggle is off.
+        self.partner._ensure_line_messaging_ready()
+
+        calls = {"push": 0}
+
+        def fake_push(line_user_id, messages):
+            calls["push"] += 1
+            self.assertEqual(messages[0]["type"], "flex")
+            return True
+
+        with patch.object(type(self.partner), "_line_push", fake_push), \
+                patch.object(type(self.partner), "_line_multicast", lambda *a, **k: True):
+            broadcast = self.env["partner.broadcast"].start_broadcast_for_partner(
+                self.partner,
+                {
+                    "name": "Token Only LINE",
+                    "message_type": "bubble",
+                    "bubble_config": json.dumps({
+                        "title": "Hello",
+                        "body": "Token gate",
+                        "alt_text": "Hello",
+                    }),
+                    "send_line": True,
+                    "seg_member_ids": [(6, 0, [self.alice.id])],
+                },
+            )
+        self.assertNotEqual(broadcast.state, "failed")
+        self.assertFalse(broadcast.preflight_error)
+        self.assertEqual(broadcast.state, "done")
+        self.assertEqual(calls["push"], 1)
+        self.assertEqual(broadcast.line_sent, 1)
 
     # ------------------------------------------------------------------
     # Audience filters
@@ -391,3 +438,179 @@ class TestPortalBroadcast(TransactionCase):
         self.assertEqual(data["reward"]["points"]["value"], 5)
         self.assertEqual(data["created_by"]["id"], self.portal_admin.id)
         self.assertIn("last_active_definition", data["filters"])
+
+    # ------------------------------------------------------------------
+    # Reward CTA defaults (coupon → /coupon/my, points → /history)
+    # ------------------------------------------------------------------
+    def test_default_reward_cta_urls_for_coupon_and_points(self):
+        frontend = "https://crm-dev.bopp.digital"
+        with patch.dict("os.environ", {"FRONTEND_PATH": frontend}):
+            coupon_cta = self.partner.get_default_reward_cta("coupon", coupon_id=self.coupon.id)
+            points_cta = self.partner.get_default_reward_cta("points")
+            flags = self.partner.serialize_portal_broadcast_flags()
+
+        self.assertEqual(coupon_cta["cta_label"], DEFAULT_COUPON_CTA_LABEL)
+        self.assertEqual(
+            coupon_cta["cta_url"],
+            f"{frontend}/{self.partner.slug}/coupon/my",
+        )
+        self.assertEqual(points_cta["cta_label"], DEFAULT_POINTS_CTA_LABEL)
+        self.assertEqual(
+            points_cta["cta_url"],
+            f"{frontend}/{self.partner.slug}/history",
+        )
+        self.assertEqual(flags["default_reward_cta"]["coupon"]["cta_url"], coupon_cta["cta_url"])
+        self.assertEqual(flags["default_reward_cta"]["points"]["cta_url"], points_cta["cta_url"])
+
+    def test_default_reward_cta_falls_back_to_liff_when_no_frontend_path(self):
+        self.partner.partner_line_liff_id = "1234567-abcdef"
+        real_getenv = os.getenv
+
+        def getenv_no_frontend(key, default=None):
+            if key == "FRONTEND_PATH":
+                return ""
+            return real_getenv(key, default)
+
+        with patch(
+            "odoo.addons.crm_custom.models.partner.line_messaging.os.getenv",
+            side_effect=getenv_no_frontend,
+        ):
+            coupon_cta = self.partner.get_default_reward_cta("coupon")
+        self.assertEqual(
+            coupon_cta["cta_url"],
+            "https://liff.line.me/1234567-abcdef/coupon/my",
+        )
+
+    def test_bubble_auto_fills_coupon_cta_url(self):
+        frontend = "https://crm-dev.bopp.digital"
+        expected_url = f"{frontend}/{self.partner.slug}/coupon/my"
+        with patch.dict("os.environ", {"FRONTEND_PATH": frontend}):
+            broadcast = self.env["partner.broadcast"].create({
+                "name": "Coupon CTA Bubble",
+                "partner_id": self.partner.id,
+                "message_type": "bubble",
+                "bubble_config": json.dumps({
+                    "title": "รับคูปอง",
+                    "body": "ของขวัญสำหรับคุณ",
+                    "alt_text": "รับคูปอง",
+                }),
+                "include_coupon": True,
+                "coupon_id": self.coupon.id,
+                "send_line": False,
+                "dry_run": True,
+            })
+            _type, _text, flex_payload, _image = broadcast._prepare_message_content()
+            default_cta = broadcast._default_reward_cta()
+
+        contents = json.loads(flex_payload)
+        action = contents["footer"]["contents"][0]["action"]
+        self.assertEqual(action["uri"], expected_url)
+        self.assertEqual(action["label"], DEFAULT_COUPON_CTA_LABEL)
+        self.assertEqual(default_cta["cta_url"], expected_url)
+        self.assertEqual(default_cta["cta_label"], DEFAULT_COUPON_CTA_LABEL)
+
+        # Persisted bubble_config should also carry the auto CTA.
+        stored = json.loads(broadcast.bubble_config)
+        self.assertEqual(stored["cta_url"], expected_url)
+        self.assertEqual(stored["cta_label"], DEFAULT_COUPON_CTA_LABEL)
+
+    def test_bubble_auto_fills_points_cta_url(self):
+        frontend = "https://crm-dev.bopp.digital"
+        expected_url = f"{frontend}/{self.partner.slug}/history"
+        with patch.dict("os.environ", {"FRONTEND_PATH": frontend}):
+            broadcast = self.env["partner.broadcast"].create({
+                "name": "Points CTA Bubble",
+                "partner_id": self.partner.id,
+                "message_type": "bubble",
+                "bubble_config": json.dumps({
+                    "title": "รับ Point",
+                    "body": "+30 points",
+                    "alt_text": "รับ Point",
+                }),
+                "include_points": True,
+                "point_value": 30,
+                "point_currency_id": self.currency.id,
+                "send_line": False,
+                "dry_run": True,
+            })
+            _type, _text, flex_payload, _image = broadcast._prepare_message_content()
+
+        contents = json.loads(flex_payload)
+        action = contents["footer"]["contents"][0]["action"]
+        self.assertEqual(action["uri"], expected_url)
+        self.assertEqual(action["label"], DEFAULT_POINTS_CTA_LABEL)
+
+    def test_manual_cta_url_is_not_overridden_by_reward_default(self):
+        manual = "https://crm-dev.bopp.digital/custom-landing"
+        frontend = "https://crm-dev.bopp.digital"
+        with patch.dict("os.environ", {"FRONTEND_PATH": frontend}):
+            config = apply_default_reward_cta(
+                {
+                    "title": "Hi",
+                    "cta_label": "เปิดเลย",
+                    "cta_url": manual,
+                },
+                self.partner.get_default_reward_cta("points"),
+            )
+        self.assertEqual(config["cta_url"], manual)
+        self.assertEqual(config["cta_label"], "เปิดเลย")
+
+    def test_flex_bubble_omits_hero_when_image_url_empty(self):
+        bubble = build_flex_bubble({
+            "title": "ไม่มีรูป",
+            "body": "ข้อความอย่างเดียว",
+        })
+        self.assertNotIn("hero", bubble)
+
+        with_hero = build_flex_bubble({
+            "title": "มีรูป",
+            "hero_image_url": "https://cdn.example.com/hero.png",
+        })
+        self.assertEqual(with_hero["hero"]["url"], "https://cdn.example.com/hero.png")
+
+    def test_upload_broadcast_hero_image_returns_public_https_url(self):
+        jpeg = self._tiny_jpeg_base64()
+        expected = "https://cdn.example.com/crm/partner/broadcast_hero/abc.jpg"
+
+        with patch.object(
+            type(self.partner),
+            "_upload_image_field",
+            return_value=expected,
+        ) as upload_mock:
+            url = self.partner.upload_broadcast_hero_image(jpeg)
+
+        self.assertEqual(url, expected)
+        upload_mock.assert_called_once()
+        args, _kwargs = upload_mock.call_args
+        self.assertEqual(args[0], "broadcast_hero")
+        self.assertTrue(args[1])  # prepared base64 payload
+
+    def test_prepare_broadcast_hero_rejects_oversized_and_bad_type(self):
+        from odoo.addons.util.s3 import prepare_broadcast_hero_image
+
+        with self.assertRaises(ValidationError):
+            prepare_broadcast_hero_image(base64.b64encode(b"not-an-image"))
+
+        with self.assertRaises(ValidationError):
+            prepare_broadcast_hero_image(
+                self._tiny_jpeg_base64(),
+                max_bytes=10,
+            )
+
+        prepared = prepare_broadcast_hero_image(self._tiny_jpeg_base64())
+        self.assertTrue(prepared)
+        Image.open(io.BytesIO(base64.b64decode(prepared))).verify()
+
+    def test_prepare_broadcast_hero_converts_webp_to_line_safe_format(self):
+        from odoo.addons.util.s3 import prepare_broadcast_hero_image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), color=(10, 20, 30)).save(buf, format="WEBP")
+        prepared = prepare_broadcast_hero_image(base64.b64encode(buf.getvalue()))
+        converted = Image.open(io.BytesIO(base64.b64decode(prepared)))
+        self.assertIn(converted.format, ("JPEG", "PNG"))
+
+    def _tiny_jpeg_base64(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), color=(255, 128, 0)).save(buf, format="JPEG")
+        return base64.b64encode(buf.getvalue())
