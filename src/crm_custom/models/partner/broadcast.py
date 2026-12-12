@@ -708,17 +708,37 @@ class PartnerBroadcast(models.Model):
             "total_recipients": len(users),
             "pending_recipient_ids": [(6, 0, users.ids)],
         })
+        # Persist the job + recipient rows before processing so a later SQL abort
+        # / rollback inside `_trigger_processing` cannot erase the broadcast that
+        # Portal already treats as created (and so cron can retry).
+        if not self.env.context.get("broadcast_no_commit"):
+            self.env.cr.commit()
         self._trigger_processing()
 
     def _trigger_processing(self):
+        """Run one immediate batch, then nudge cron only if work remains.
+
+        Cron is triggered *after* the immediate batch to avoid racing the same
+        pending recipients in a parallel transaction (which can abort the HTTP
+        cursor after LINE has already been called).
+        """
         self.ensure_one()
-        cron = self.env.ref("crm_custom.ir_cron_partner_broadcast", raise_if_not_found=False)
-        if cron:
-            cron._trigger()
         try:
             self._process_batch(max_chunks=1)
         except Exception:
             _logger.exception("Broadcast %s immediate batch failed", self.id)
+            # An aborted SQL transaction must not be left for the HTTP layer to
+            # "commit" — that rolls back uncommitted reward rows after LINE sent.
+            try:
+                self.env.cr.rollback()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                _logger.exception("Broadcast %s rollback after batch failure also failed", self.id)
+            return
+
+        if self.state in ("pending", "running") and self.pending_recipient_ids:
+            cron = self.env.ref("crm_custom.ir_cron_partner_broadcast", raise_if_not_found=False)
+            if cron:
+                cron._trigger()
 
     @api.model
     def _cron_process_pending_jobs(self):
@@ -726,14 +746,24 @@ class PartnerBroadcast(models.Model):
             ("state", "in", ["pending", "running"]),
         ], order="create_date asc", limit=10)
         for job in jobs:
+            job_id = job.id
             try:
                 job._process_batch()
             except Exception:
-                _logger.exception("Broadcast job %s failed", job.id)
-                job.write({
-                    "state": "failed",
-                    "finished_at": fields.Datetime.now(),
-                })
+                _logger.exception("Broadcast job %s failed", job_id)
+                try:
+                    self.env.cr.rollback()
+                except Exception:  # noqa: BLE001
+                    _logger.exception("Broadcast job %s rollback failed", job_id)
+                # New transaction: mark failed without relying on the aborted cursor.
+                try:
+                    self.browse(job_id).write({
+                        "state": "failed",
+                        "finished_at": fields.Datetime.now(),
+                        "last_error": "Broadcast batch failed; see server logs",
+                    })
+                except Exception:  # noqa: BLE001
+                    _logger.exception("Broadcast job %s could not mark failed", job_id)
 
     def _process_batch(self, max_chunks=None):
         self.ensure_one()
@@ -755,10 +785,31 @@ class PartnerBroadcast(models.Model):
             ])
             recipient_by_user = {r.user_id.id: r for r in recipients}
 
-            if self.include_coupon and not self._grant_coupons(users, recipient_by_user):
-                return
-            if self.include_points and not self._grant_points(users, recipient_by_user):
-                return
+            if self.dry_run:
+                # Portal dry-run must not credit rewards (only simulate LINE skip).
+                for recipient in recipient_by_user.values():
+                    vals = {}
+                    if recipient.coupon_status == "pending":
+                        vals["coupon_status"] = "skipped"
+                    if recipient.point_status == "pending":
+                        vals["point_status"] = "skipped"
+                    if vals:
+                        recipient.write(vals)
+            else:
+                if self.include_coupon and not self._grant_coupons(users, recipient_by_user):
+                    return
+                if self.include_points and not self._grant_points(users, recipient_by_user):
+                    return
+                # Commit rewards BEFORE the external LINE call. Otherwise a later
+                # SQL abort (or swallowed exception leaving an aborted cursor) rolls
+                # back crm.user.point / crm.user.coupon while members already got a
+                # Flex message promising +N points / a coupon.
+                if (
+                    (self.include_coupon or self.include_points)
+                    and not self.env.context.get("broadcast_no_commit")
+                ):
+                    self.env.cr.commit()
+
             if self.send_line:
                 if not self._send_line(users, recipient_by_user):
                     return
@@ -777,7 +828,7 @@ class PartnerBroadcast(models.Model):
             self.write({"state": "done", "finished_at": fields.Datetime.now()})
 
     def _grant_coupons(self, users, recipient_by_user):
-        """Return True to continue, False to stop the job (pool empty)."""
+        """Grant via partner.coupon.grant_to_user (canonical). Return False if pool empty."""
         self.ensure_one()
         note = f"Broadcast: {self.name}"
         year = fields.Date.context_today(self).year
@@ -803,6 +854,12 @@ class PartnerBroadcast(models.Model):
                         "finished_at": fields.Datetime.now(),
                     })
                     return False
+                _logger.warning(
+                    "Broadcast %s coupon grant failed for user %s: %s",
+                    self.id,
+                    user.id,
+                    error,
+                )
                 recipient.write({"coupon_status": "error", "line_error": str(error)})
                 continue
 
@@ -818,7 +875,7 @@ class PartnerBroadcast(models.Model):
         return True
 
     def _grant_points(self, users, recipient_by_user):
-        """Grant points only to pending recipients; skip already-granted on retries."""
+        """Grant via crm.user.adjust_point (canonical ledger). Skip already-granted on retries."""
         self.ensure_one()
         note = (self.point_note or "").strip() or f"Broadcast: {self.name}"
         granted = 0
@@ -827,17 +884,21 @@ class PartnerBroadcast(models.Model):
             if not recipient or recipient.point_status != "pending":
                 continue
             try:
-                point = self.env["crm.user.point"].sudo().create({
-                    "name": f"Broadcast: {self.name}",
-                    "admin_note": note,
-                    "value": self.point_value,
-                    "type": "earn",
-                    "given_date": fields.Datetime.now(),
-                    "currency_id": self.point_currency_id.id,
-                    "user_id": user.id,
-                    "broadcast_id": self.id,
-                })
+                point = user.sudo().adjust_point(
+                    self.point_value,
+                    "earn",
+                    self.point_currency_id,
+                    note,
+                    name=f"Broadcast: {self.name}",
+                    broadcast_id=self.id,
+                )
             except ValidationError as error:
+                _logger.warning(
+                    "Broadcast %s point grant failed for user %s: %s",
+                    self.id,
+                    user.id,
+                    error,
+                )
                 recipient.write({"point_status": "error", "line_error": str(error)})
                 continue
             recipient.write({"point_status": "granted", "user_point_id": point.id})

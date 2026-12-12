@@ -300,7 +300,23 @@ class User(models.Model):
         users._grant_join_rewards()
         return users
 
-    def adjust_point(self, value, point_type, currency, note, expiration_date=None):
+    def adjust_point(
+        self,
+        value,
+        point_type,
+        currency,
+        note,
+        expiration_date=None,
+        *,
+        name=None,
+        broadcast_id=False,
+    ):
+        """Canonical member point ledger write (Portal, CRM wizard, Broadcast).
+
+        Creates a ``crm.user.point`` row — balances and LIFF/Portal history are
+        derived from these rows (earn − transfer − burn). Optional ``name`` /
+        ``broadcast_id`` let Broadcast keep attribution without a separate path.
+        """
         self.ensure_one()
         if not note or not note.strip():
             raise ValidationError("กรุณาระบุหมายเหตุ")
@@ -309,8 +325,8 @@ class User(models.Model):
         if currency.partner_id != self.partner_id:
             raise ValidationError("Point currency must belong to this partner.")
 
-        return self.env["crm.user.point"].create({
-            "name": "คะแนนจากแอดมิน",
+        vals = {
+            "name": (name or "").strip() or "คะแนนจากแอดมิน",
             "admin_note": f"{self.env.user.display_name}: {note.strip()}",
             "value": value,
             "type": point_type,
@@ -318,7 +334,10 @@ class User(models.Model):
             "expiration_date": expiration_date,
             "currency_id": currency.id,
             "user_id": self.id,
-        })
+        }
+        if broadcast_id:
+            vals["broadcast_id"] = broadcast_id
+        return self.env["crm.user.point"].create(vals)
 
     def action_open_user(self):
         self.ensure_one()

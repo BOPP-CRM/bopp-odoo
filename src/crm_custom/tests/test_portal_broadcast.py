@@ -612,7 +612,24 @@ class TestPortalBroadcast(TransactionCase):
         self.assertEqual(holders, self.alice)
         self.assertEqual(broadcast.created_by_portal_user_id, self.portal_admin)
 
+        # Canonical coupon fields visible to LIFF /coupon/my and Portal member coupons.
+        user_coupon = self.alice.coupon_ids.filtered(lambda c: c.coupon_id == self.coupon)[:1]
+        self.assertTrue(user_coupon)
+        self.assertEqual(user_coupon.partner_id, self.partner)
+        self.assertEqual(user_coupon.user_id, self.alice)
+        self.assertEqual(user_coupon.currency_id, self.currency)
+        self.assertEqual(user_coupon.value, self.coupon.value)
+        self.assertEqual(user_coupon.state, "redeemed")
+        self.assertFalse(user_coupon.is_used)
+        self.assertTrue(user_coupon.code)
+        self.assertTrue(user_coupon.acquired_date)
+        self.assertIn("Broadcast:", user_coupon.admin_note or "")
+        recipient = broadcast.recipient_ids.filtered(lambda r: r.user_id == self.alice)
+        self.assertEqual(recipient.coupon_status, "granted")
+        self.assertEqual(recipient.user_coupon_id, user_coupon)
+
     def test_points_granted_only_to_one_on_one_member(self):
+        balance_before = self.cara._get_currency_balance(self.currency)
         broadcast = self.env["partner.broadcast"].start_broadcast_for_partner(
             self.partner,
             {
@@ -634,6 +651,13 @@ class TestPortalBroadcast(TransactionCase):
         self.assertEqual(len(points), 1)
         self.assertEqual(points.user_id, self.cara)
         self.assertEqual(points.value, 25)
+        self.assertEqual(points.type, "earn")
+        self.assertEqual(points.currency_id, self.currency)
+        self.assertTrue(points.name.startswith("Broadcast:"))
+        self.assertEqual(
+            self.cara._get_currency_balance(self.currency),
+            balance_before + 25,
+        )
         self.assertEqual(self.alice.point_ids.filtered(lambda p: p.broadcast_id == broadcast), self.env["crm.user.point"])
 
         # Retry processing must not double-grant.
@@ -644,6 +668,121 @@ class TestPortalBroadcast(TransactionCase):
             self.env["crm.user.point"].search_count([("broadcast_id", "=", broadcast.id)]),
             1,
         )
+        self.assertEqual(
+            self.cara._get_currency_balance(self.currency),
+            balance_before + 25,
+        )
+
+    def test_portal_reward_payload_point_alias_grants_balance_and_history(self):
+        """Controller must accept reward.type 'point' or 'points' and credit the ledger."""
+        from odoo.addons.crm_custom.controllers.portal.broadcasts import PortalBroadcastsController
+
+        controller = PortalBroadcastsController()
+        with patch(
+            "odoo.addons.crm_custom.controllers.portal.broadcasts.request"
+        ) as mock_request:
+            mock_request.env = self.env
+            for reward_type in ("points", "point"):
+                vals, _points_filter = controller._broadcast_vals_from_payload(
+                    self.partner,
+                    {
+                        "name": f"Portal {reward_type}",
+                        "send_line": False,
+                        "message_type": "text",
+                        "message_text": "gift",
+                        "filters": {"member_ids": [self.bob.id]},
+                        "reward": {
+                            "type": reward_type,
+                            "value": 100,
+                            "currency_id": self.currency.id,
+                            "note": "LOGA gift",
+                        },
+                    },
+                    require_name=True,
+                )
+                self.assertTrue(vals["include_points"], reward_type)
+                self.assertFalse(vals["include_coupon"], reward_type)
+                self.assertEqual(vals["point_value"], 100)
+                self.assertEqual(vals["point_currency_id"], self.currency.id)
+
+        balance_before = self.bob._get_currency_balance(self.currency)
+        broadcast = self.env["partner.broadcast"].start_broadcast_for_partner(
+            self.partner,
+            {
+                "name": "Portal Points Credit",
+                "message_type": "bubble",
+                "bubble_config": json.dumps({
+                    "title": "คุณได้รับ Point พิเศษ!",
+                    "body": "สะสม Point ได้ทันที",
+                    "alt_text": "Point gift",
+                }),
+                "send_line": False,
+                "include_points": True,
+                "point_value": 100,
+                "point_currency_id": self.currency.id,
+                "point_note": "LOGA gift",
+                "seg_member_ids": [(6, 0, [self.bob.id])],
+            },
+            portal_user=self.portal_admin,
+        )
+        self.assertEqual(broadcast.state, "done")
+        self.assertEqual(broadcast.points_granted, 1)
+        self.assertEqual(
+            self.bob._get_currency_balance(self.currency),
+            balance_before + 100,
+        )
+        history = self.bob.point_ids.filtered(lambda p: p.broadcast_id == broadcast)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history.type, "earn")
+        self.assertEqual(history.value, 100)
+        self.assertEqual(history.currency_id, self.currency)
+        # Flex reward highlight uses the same currency name members see.
+        self.assertEqual(
+            broadcast._auto_reward_text(),
+            f"+100 {self.currency.name}",
+        )
+
+    def test_dry_run_does_not_grant_points_or_coupons(self):
+        balance_before = self.alice._get_currency_balance(self.currency)
+        coupons_before = len(self.alice.coupon_ids)
+        broadcast = self.env["partner.broadcast"].start_broadcast_for_partner(
+            self.partner,
+            {
+                "name": "Dry Run Points",
+                "message_type": "text",
+                "message_text": "dry",
+                "send_line": False,
+                "dry_run": True,
+                "include_points": True,
+                "point_value": 50,
+                "point_currency_id": self.currency.id,
+                "seg_member_ids": [(6, 0, [self.alice.id])],
+            },
+            portal_user=self.portal_admin,
+        )
+        self.assertEqual(broadcast.state, "done")
+        self.assertEqual(broadcast.points_granted, 0)
+        self.assertFalse(self.env["crm.user.point"].search([("broadcast_id", "=", broadcast.id)]))
+        self.assertEqual(self.alice._get_currency_balance(self.currency), balance_before)
+        recipient = broadcast.recipient_ids.filtered(lambda r: r.user_id == self.alice)
+        self.assertEqual(recipient.point_status, "skipped")
+
+        coupon_broadcast = self.env["partner.broadcast"].start_broadcast_for_partner(
+            self.partner,
+            {
+                "name": "Dry Run Coupon",
+                "message_type": "text",
+                "message_text": "dry coupon",
+                "send_line": False,
+                "dry_run": True,
+                "include_coupon": True,
+                "coupon_id": self.coupon.id,
+                "seg_member_ids": [(6, 0, [self.alice.id])],
+            },
+            portal_user=self.portal_admin,
+        )
+        self.assertEqual(coupon_broadcast.coupon_granted, 0)
+        self.assertEqual(len(self.alice.coupon_ids), coupons_before)
 
     def test_cannot_attach_coupon_and_points_together(self):
         with self.assertRaises(ValidationError):
@@ -1001,6 +1140,39 @@ class TestPortalBroadcast(TransactionCase):
         ), patch.dict(os.environ, {"BACKEND_PATH": backend}, clear=False):
             url = self.partner.upload_broadcast_hero_image(jpeg)
         self.assertTrue(url.startswith(f"{backend}/api/portal/broadcasts/images/"))
+
+    def test_upload_broadcast_hero_uses_forwarded_request_host_without_backend_path(self):
+        """When BACKEND_PATH is unset, prefer X-Forwarded-Proto/Host over http web.base.url."""
+        from odoo.addons.util.s3 import get_public_backend_base_url
+
+        class FakeHeaders(dict):
+            def get(self, key, default=None):
+                return super().get(key, default)
+
+        class FakeRequest:
+            scheme = "http"
+            url_root = "http://odoo.internal:8069/"
+            headers = FakeHeaders({
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "odoo-dev.bopp.digital",
+                "Host": "odoo.internal:8069",
+            })
+
+        with patch.dict(os.environ, {"BACKEND_PATH": ""}, clear=False):
+            base = get_public_backend_base_url(self.env, httprequest=FakeRequest())
+        self.assertEqual(base, "https://odoo-dev.bopp.digital")
+
+        jpeg = self._tiny_jpeg_base64()
+        with patch.object(
+            type(self.partner),
+            "_upload_image_field",
+            side_effect=ValidationError("S3 down"),
+        ), patch.dict(os.environ, {"BACKEND_PATH": ""}, clear=False), patch(
+            "odoo.http.request"
+        ) as mock_request:
+            mock_request.httprequest = FakeRequest()
+            url = self.partner.upload_broadcast_hero_image(jpeg)
+        self.assertTrue(url.startswith("https://odoo-dev.bopp.digital/api/portal/broadcasts/images/"))
 
     def test_prepare_broadcast_hero_rejects_oversized_and_bad_type(self):
         from odoo.addons.util.s3 import prepare_broadcast_hero_image

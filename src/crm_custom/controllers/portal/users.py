@@ -333,6 +333,12 @@ class PortalUsersController(http.Controller):
         return data
 
     def _serialize_point_source(self, point):
+        if point.broadcast_id:
+            return {
+                "kind": "broadcast",
+                "id": point.broadcast_id.id,
+                "name": point.broadcast_id.name,
+            }
         if point.point_redeem_id:
             return {
                 "kind": "redeem_qr",
