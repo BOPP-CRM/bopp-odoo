@@ -801,6 +801,36 @@ class TestPortalBroadcast(TransactionCase):
         self.assertEqual(config["cta_url"], manual)
         self.assertEqual(config["cta_label"], "เปิดเลย")
 
+    def test_flex_bubble_omits_header_when_empty(self):
+        """Empty/whitespace header_text must omit Flex ``header`` (no partner.name fallback)."""
+        no_header = build_flex_bubble({
+            "title": "ไม่มี header",
+            "body": "ข้อความอย่างเดียว",
+        })
+        self.assertNotIn("header", no_header)
+
+        empty_string = build_flex_bubble({
+            "title": "Header ว่าง",
+            "header_text": "",
+            "header": "",
+        })
+        self.assertNotIn("header", empty_string)
+
+        whitespace = build_flex_bubble({
+            "title": "Header ช่องว่าง",
+            "header_text": "   ",
+            "badge_text": "\t",
+            "header": "  \n",
+        })
+        self.assertNotIn("header", whitespace)
+
+        with_header = build_flex_bubble({
+            "title": "มี header",
+            "header_text": "Brand",
+        })
+        self.assertIn("header", with_header)
+        self.assertEqual(with_header["header"]["contents"][0]["text"], "Brand")
+
     def test_flex_bubble_omits_hero_when_image_url_empty(self):
         bubble = build_flex_bubble({
             "title": "ไม่มีรูป",
