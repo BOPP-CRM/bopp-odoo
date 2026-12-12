@@ -14,6 +14,7 @@ from PIL import Image
 from odoo.addons.crm_custom.models.partner.flex_bubble import (
     apply_default_reward_cta,
     build_flex_bubble,
+    build_reward_highlight,
     bubble_config_to_flex_payload,
 )
 from odoo.addons.crm_custom.models.partner.line_messaging import (
@@ -478,11 +479,14 @@ class TestPortalBroadcast(TransactionCase):
             "cta_label": "เปิดเลย",
             "cta_url": "https://crm-dev.bopp.digital/loga",
             "hero_image_url": "https://example.com/hero.png",
-        }, reward_text="🎁 Broadcast Coupon (50 LOGA)")
+        }, reward_text="Broadcast Coupon (50 LOGA)")
         self.assertEqual(bubble["type"], "bubble")
         self.assertEqual(bubble["header"]["contents"][0]["text"], "LOGA")
         self.assertEqual(bubble["hero"]["url"], "https://example.com/hero.png")
         self.assertEqual(bubble["footer"]["contents"][0]["action"]["uri"], "https://crm-dev.bopp.digital/loga")
+        reward_box = bubble["body"]["contents"][-1]
+        self.assertEqual(reward_box["contents"][0]["text"], "Broadcast Coupon (50 LOGA)")
+        self.assertNotIn("🎁", reward_box["contents"][0]["text"])
 
         payload = bubble_config_to_flex_payload({
             "title": "Hi",
@@ -492,6 +496,25 @@ class TestPortalBroadcast(TransactionCase):
         messages = self.env["partner"]._build_line_messages("flex", "preview", payload)
         self.assertEqual(messages[0]["type"], "flex")
         self.assertEqual(messages[0]["contents"]["type"], "bubble")
+
+    def test_build_reward_highlight_has_no_gift_emoji(self):
+        coupon_text = build_reward_highlight(coupon=self.coupon)
+        currency_name = self.coupon.currency_id.name
+        self.assertEqual(
+            coupon_text,
+            f"Broadcast Coupon (50 {currency_name})",
+        )
+        self.assertNotIn("🎁", coupon_text)
+        self.assertNotIn("✨", coupon_text)
+        self.assertTrue(coupon_text.startswith("Broadcast Coupon"))
+
+        points_text = build_reward_highlight(
+            point_value=100,
+            point_currency_name="LOGA Point",
+        )
+        self.assertEqual(points_text, "+100 LOGA Point")
+        self.assertNotIn("🎁", points_text)
+        self.assertNotIn("✨", points_text)
 
     def test_broadcast_compiles_bubble_config(self):
         broadcast = self.env["partner.broadcast"].create({
@@ -513,6 +536,54 @@ class TestPortalBroadcast(TransactionCase):
         contents = json.loads(flex_payload)
         self.assertEqual(contents["type"], "bubble")
         self.assertEqual(contents["body"]["contents"][0]["text"], "สวัสดี")
+        self.assertNotIn("hero", contents)
+
+    def test_broadcast_empty_hero_image_url_never_raises(self):
+        """Empty/blank/False hero_image_url must omit hero — never https validation error."""
+        for empty_hero in ("", "   ", None, False):
+            bubble = build_flex_bubble({
+                "title": "ไม่มีรูป",
+                "body": "ok",
+                "hero_image_url": empty_hero,
+            })
+            self.assertNotIn("hero", bubble)
+
+        # Create + compile path with explicit empty hero and Odoo-False attach_image_url.
+        broadcast = self.env["partner.broadcast"].create({
+            "name": "No Hero Broadcast",
+            "partner_id": self.partner.id,
+            "message_type": "bubble",
+            "bubble_config": json.dumps({
+                "title": "สวัสดี",
+                "body": "ไม่มี hero",
+                "hero_image_url": "",
+                "alt_text": "alt",
+            }),
+            "attach_image_url": False,
+            "send_line": False,
+            "dry_run": True,
+        })
+        _message_type, _text, flex_payload, _image = broadcast._prepare_message_content()
+        contents = json.loads(flex_payload)
+        self.assertNotIn("hero", contents)
+
+        # Preview path: whitespace / False hero must not raise ValidationError.
+        draft = self._draft(
+            message_type="bubble",
+            bubble_config=json.dumps({
+                "title": "Preview",
+                "body": "no hero",
+                "hero_image_url": "  ",
+            }),
+            attach_image_url=False,
+            send_line=False,
+        )
+        resolved = draft._bubble_config_with_reward_cta()
+        compiled = bubble_config_to_flex_payload(
+            resolved,
+            fallback_hero_url=draft.attach_image_url or "",
+        )
+        self.assertNotIn("hero", json.loads(compiled))
 
     # ------------------------------------------------------------------
     # Rewards: coupon / points, 1-on-1, idempotency
@@ -838,11 +909,25 @@ class TestPortalBroadcast(TransactionCase):
         })
         self.assertNotIn("hero", bubble)
 
+        for empty_hero in ("", "   ", None, False):
+            omitted = build_flex_bubble({
+                "title": "ไม่มีรูป",
+                "body": "ข้อความอย่างเดียว",
+                "hero_image_url": empty_hero,
+            })
+            self.assertNotIn("hero", omitted)
+
         with_hero = build_flex_bubble({
             "title": "มีรูป",
             "hero_image_url": "https://cdn.example.com/hero.png",
         })
         self.assertEqual(with_hero["hero"]["url"], "https://cdn.example.com/hero.png")
+
+        with self.assertRaises(ValidationError):
+            build_flex_bubble({
+                "title": "bad hero",
+                "hero_image_url": "http://insecure.example.com/hero.png",
+            })
 
     def test_upload_broadcast_hero_image_returns_public_https_url(self):
         jpeg = self._tiny_jpeg_base64()
@@ -860,6 +945,62 @@ class TestPortalBroadcast(TransactionCase):
         args, _kwargs = upload_mock.call_args
         self.assertEqual(args[0], "broadcast_hero")
         self.assertTrue(args[1])  # prepared base64 payload
+
+    def test_upload_broadcast_hero_falls_back_to_attachment_on_s3_failure(self):
+        """InvalidAccessKeyId / S3 ValidationError must still yield a public HTTPS URL."""
+        jpeg = self._tiny_jpeg_base64()
+        backend = "https://odoo-dev.bopp.digital"
+
+        with patch.object(
+            type(self.partner),
+            "_upload_image_field",
+            side_effect=ValidationError(
+                "Failed to upload image to S3: An error occurred (InvalidAccessKeyId) "
+                "when calling the PutObject operation: The AWS Access Key Id you "
+                "provided does not exist in our records."
+            ),
+        ), patch.dict(os.environ, {"BACKEND_PATH": backend}, clear=False):
+            url = self.partner.upload_broadcast_hero_image(jpeg)
+
+        self.assertTrue(url.startswith(f"{backend}/api/portal/broadcasts/images/"))
+        token = url.rsplit("/", 1)[-1]
+        attachment = self.partner.find_broadcast_hero_attachment(token)
+        self.assertTrue(attachment)
+        self.assertTrue(attachment.public)
+        self.assertEqual(attachment.access_token, token)
+        self.assertTrue(attachment.name.startswith(f"broadcast_hero_{token}"))
+        Image.open(io.BytesIO(base64.b64decode(attachment.datas))).verify()
+
+        # Public GET helper must resolve the same attachment for LINE fetches.
+        from odoo.addons.crm_custom.controllers.portal.broadcasts import (
+            PortalBroadcastsController,
+        )
+        from odoo.http import Response
+
+        controller = PortalBroadcastsController()
+        with patch(
+            "odoo.addons.crm_custom.controllers.portal.broadcasts.request"
+        ) as mock_request:
+            mock_request.env = self.env
+            response = controller.get_broadcast_hero_image(token)
+        self.assertIsInstance(response, Response)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("image/", response.headers.get("Content-Type", ""))
+        self.assertIn("public", response.headers.get("Cache-Control", ""))
+
+        missing = self.partner.find_broadcast_hero_attachment("0" * 32)
+        self.assertFalse(missing)
+
+    def test_upload_broadcast_hero_falls_back_when_s3_returns_non_https(self):
+        jpeg = self._tiny_jpeg_base64()
+        backend = "https://odoo-dev.bopp.digital"
+        with patch.object(
+            type(self.partner),
+            "_upload_image_field",
+            return_value=False,
+        ), patch.dict(os.environ, {"BACKEND_PATH": backend}, clear=False):
+            url = self.partner.upload_broadcast_hero_image(jpeg)
+        self.assertTrue(url.startswith(f"{backend}/api/portal/broadcasts/images/"))
 
     def test_prepare_broadcast_hero_rejects_oversized_and_bad_type(self):
         from odoo.addons.util.s3 import prepare_broadcast_hero_image

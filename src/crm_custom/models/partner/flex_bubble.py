@@ -18,7 +18,8 @@ _DEFAULT_HEADER_BG = "#1F2937"
 
 
 def _clean(value):
-    if value is None:
+    # Odoo empty Char/Text fields are False; treat like None/blank.
+    if value is None or value is False:
         return ""
     return str(value).strip()
 
@@ -31,6 +32,11 @@ def _normalize_color(value, default=_DEFAULT_ACCENT):
 
 
 def _normalize_https_url(value, field_label):
+    """Return a https URL, or "" when value is empty/blank (no hero / no CTA).
+
+    Empty string, whitespace, None, and Odoo False are valid "omitted" values
+    and must never raise. Non-empty non-https values still raise ValidationError.
+    """
     url = _clean(value)
     if not url:
         return ""
@@ -40,14 +46,17 @@ def _normalize_https_url(value, field_label):
 
 
 def build_reward_highlight(coupon=None, point_value=None, point_currency_name=None):
-    """Auto reward line shown on the bubble when a coupon/points reward is attached."""
+    """Auto reward line shown on the bubble when a coupon/points reward is attached.
+
+    Plain text only — no gift/sparkle emoji prefixes (LINE Flex reward pill).
+    """
     if coupon:
         value = coupon.value
         currency = coupon.currency_id.name if coupon.currency_id else ""
         if value:
             suffix = f" ({value:g} {currency})".rstrip() if currency else f" ({value:g})"
-            return f"🎁 {coupon.name}{suffix}"
-        return f"🎁 {coupon.name}"
+            return f"{coupon.name}{suffix}"
+        return f"{coupon.name}"
 
     if point_value:
         currency = _clean(point_currency_name) or "Points"
@@ -56,7 +65,7 @@ def build_reward_highlight(coupon=None, point_value=None, point_currency_name=No
         except (TypeError, ValueError):
             amount = 0
         if amount > 0:
-            return f"✨ +{amount:g} {currency}"
+            return f"+{amount:g} {currency}"
     return ""
 
 

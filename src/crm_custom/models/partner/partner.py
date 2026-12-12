@@ -1,12 +1,23 @@
-import re
+import base64
+import io
+import logging
 import os
+import re
+import uuid
 
 from odoo import api, fields, models
 from odoo.exceptions import ValidationError
+from PIL import Image
 
-from ....util.s3 import prepare_broadcast_hero_image
+from ....util.s3 import (
+    get_public_backend_base_url,
+    prepare_broadcast_hero_image,
+)
+
+_logger = logging.getLogger(__name__)
 
 HEX_COLOR_PATTERN = re.compile(r"^#[0-9A-Fa-f]{6}$")
+BROADCAST_HERO_ATTACHMENT_PREFIX = "broadcast_hero_"
 
 
 class Inventory(models.Model):
@@ -221,11 +232,81 @@ class Inventory(models.Model):
         """Upload a public HTTPS hero image for LINE Flex Broadcast bubbles.
 
         Validates type/size (JPEG/PNG/WEBP, <= 5 MB), converts WEBP to JPEG/PNG,
-        stores via the shared S3 helper, and returns the public URL.
+        stores via the shared S3 helper (same path as coupons/receipts/logos).
+
+        When S3 is unconfigured or PutObject fails (e.g. InvalidAccessKeyId on
+        dev), falls back to a public ``ir.attachment`` served at
+        ``GET /api/portal/broadcasts/images/<uuid>`` so LINE can still fetch
+        the hero over HTTPS without auth.
         """
         self.ensure_one()
         prepared = prepare_broadcast_hero_image(image_data)
-        return self._upload_image_field("broadcast_hero", prepared)
+        try:
+            url = self._upload_image_field("broadcast_hero", prepared)
+            if url and str(url).startswith("https://"):
+                return url
+            _logger.warning(
+                "Broadcast hero S3 upload returned non-HTTPS URL %r; "
+                "falling back to ir.attachment",
+                url,
+            )
+        except ValidationError as error:
+            _logger.warning(
+                "Broadcast hero S3 upload failed (%s); falling back to ir.attachment",
+                error,
+            )
+        return self._store_broadcast_hero_attachment(prepared)
+
+    def _store_broadcast_hero_attachment(self, prepared_b64):
+        """Persist prepared hero bytes as a public ir.attachment; return HTTPS URL."""
+        self.ensure_one()
+        token = uuid.uuid4().hex
+        if isinstance(prepared_b64, memoryview):
+            prepared_b64 = prepared_b64.tobytes()
+        if isinstance(prepared_b64, bytes):
+            datas = prepared_b64.decode("ascii")
+            image_bytes = base64.b64decode(prepared_b64)
+        else:
+            datas = prepared_b64
+            image_bytes = base64.b64decode(prepared_b64)
+
+        image = Image.open(io.BytesIO(image_bytes))
+        image_format = (image.format or "JPEG").upper()
+        mime_type = Image.MIME.get(image_format, "image/jpeg")
+        extension = ".png" if image_format == "PNG" else ".jpg"
+
+        self.env["ir.attachment"].sudo().create({
+            "name": f"{BROADCAST_HERO_ATTACHMENT_PREFIX}{token}{extension}",
+            "datas": datas,
+            "mimetype": mime_type,
+            "res_model": self._name,
+            "res_id": self.id,
+            "type": "binary",
+            "public": True,
+            "access_token": token,
+        })
+
+        base = get_public_backend_base_url(self.env)
+        if not base or not str(base).startswith("https://"):
+            raise ValidationError(
+                "อัปโหลดรูปภาพไปยัง S3 ไม่สำเร็จ และไม่สามารถสร้าง URL แบบ https "
+                "สำหรับเก็บรูปในระบบได้ (ตั้งค่า BACKEND_PATH เป็น https://...)"
+            )
+        return f"{base}/api/portal/broadcasts/images/{token}"
+
+    @api.model
+    def find_broadcast_hero_attachment(self, token):
+        """Return the public broadcast-hero attachment for an unguessable token, or empty."""
+        token = (token or "").strip()
+        if not token or len(token) < 16 or not all(
+            ch in "0123456789abcdef" for ch in token.lower()
+        ):
+            return self.env["ir.attachment"]
+        return self.env["ir.attachment"].sudo().search([
+            ("access_token", "=", token),
+            ("name", "=like", f"{BROADCAST_HERO_ATTACHMENT_PREFIX}{token}%"),
+            ("public", "=", True),
+        ], limit=1)
 
     @api.depends("logo")
     def _compute_logo_file(self):

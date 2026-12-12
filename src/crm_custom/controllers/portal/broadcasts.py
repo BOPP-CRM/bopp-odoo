@@ -6,7 +6,7 @@ from odoo.exceptions import ValidationError
 from odoo.http import request
 
 from ....util.portal_auth import get_portal_admin_from_request
-from ....util.request import json_response
+from ....util.request import image_bytes_response, json_response
 
 BROADCAST_CONTENT_FIELDS = (
     "name",
@@ -239,6 +239,29 @@ class PortalBroadcastsController(http.Controller):
             )
 
         return json_response({"url": url}, status=201)
+
+    @http.route(
+        "/api/portal/broadcasts/images/<string:token>",
+        type="http",
+        auth="public",
+        methods=["GET"],
+        csrf=False,
+        cors="*",
+    )
+    def get_broadcast_hero_image(self, token, **kwargs):
+        """Serve a locally stored broadcast hero image (S3 fallback).
+
+        Unauthenticated on purpose: LINE's servers fetch Flex hero ``url``
+        values directly with no cookies or portal tokens.
+        """
+        attachment = request.env["partner"].sudo().find_broadcast_hero_attachment(token)
+        if not attachment or not attachment.datas:
+            return request.not_found()
+        raw = base64.b64decode(attachment.datas)
+        return image_bytes_response(
+            raw,
+            content_type=attachment.mimetype or "image/jpeg",
+        )
 
     @http.route("/api/portal/broadcasts", type="http", auth="public", methods=["GET"], csrf=False, cors="*")
     def list_broadcasts(self, **kwargs):

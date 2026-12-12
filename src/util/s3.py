@@ -26,6 +26,34 @@ def get_s3_settings():
     }
 
 
+def is_s3_configured(settings=None):
+    """Return True when the minimum AWS S3 env vars are present (not validated live)."""
+    settings = settings or get_s3_settings()
+    return bool(
+        settings.get("access_key")
+        and settings.get("secret_key")
+        and settings.get("bucket")
+    )
+
+
+def get_public_backend_base_url(env=None):
+    """Public HTTPS base URL for serving locally stored broadcast hero images.
+
+    Prefer ``BACKEND_PATH`` (deployment public API origin). Fall back to
+    ``web.base.url``. LINE Flex hero URLs must be ``https://``.
+    """
+    backend = (os.getenv("BACKEND_PATH") or "").rstrip("/")
+    if backend:
+        return backend
+    if env is not None:
+        base = (
+            env["ir.config_parameter"].sudo().get_param("web.base.url") or ""
+        ).rstrip("/")
+        if base:
+            return base
+    return ""
+
+
 def _validate_s3_settings(settings):
     missing = [
         name
