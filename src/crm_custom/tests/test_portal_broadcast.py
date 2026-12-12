@@ -478,7 +478,7 @@ class TestPortalBroadcast(TransactionCase):
             "cta_label": "เปิดเลย",
             "cta_url": "https://crm-dev.bopp.digital/loga",
             "hero_image_url": "https://example.com/hero.png",
-        }, reward_text="🎁 Broadcast Coupon (50 LOGA)")
+        }, reward_text="Broadcast Coupon (50 LOGA)")
         self.assertEqual(bubble["type"], "bubble")
         self.assertEqual(bubble["header"]["contents"][0]["text"], "LOGA")
         self.assertEqual(bubble["hero"]["url"], "https://example.com/hero.png")
@@ -837,6 +837,20 @@ class TestPortalBroadcast(TransactionCase):
             "body": "ข้อความอย่างเดียว",
         })
         self.assertNotIn("hero", bubble)
+
+        # Odoo empty Char fields are False — must not become str("False") and fail https.
+        false_fallback = build_flex_bubble(
+            {"title": "ไม่มีรูป", "body": "ข้อความอย่างเดียว"},
+            fallback_hero_url=False,
+        )
+        self.assertNotIn("hero", false_fallback)
+
+        empty_hero_key = build_flex_bubble({
+            "title": "ไม่มีรูป",
+            "body": "ข้อความอย่างเดียว",
+            "hero_image_url": "",
+        })
+        self.assertNotIn("hero", empty_hero_key)
 
         with_hero = build_flex_bubble({
             "title": "มีรูป",
