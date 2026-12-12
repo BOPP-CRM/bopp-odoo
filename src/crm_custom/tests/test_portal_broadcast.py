@@ -357,6 +357,15 @@ class TestPortalBroadcast(TransactionCase):
         self.assertEqual(preview["count"], 1)
         self.assertEqual(preview["sample"][0]["id"], self.alice.id)
         self.assertEqual(preview["sample"][0]["birth_date"], "1990-07-10")
+        self.assertEqual(preview["sample"][0]["birthday"], "1990-07-10")
+        self.assertEqual(preview["sample"][0]["birthday_month"], 7)
+        self.assertEqual(preview["sample"][0]["gender"], "F")
+        self.assertEqual(preview["sample"][0]["point_balance"], 80.0)
+        self.assertEqual(preview["sample"][0]["points_currency_name"], self.currency.name)
+        self.assertTrue(preview["sample"][0]["phone_verified"])
+        self.assertFalse(preview["sample"][0]["email_verified"])
+        self.assertIsInstance(preview["sample"][0]["age"], int)
+        self.assertTrue(preview["sample"][0]["registered_at"].endswith("Z"))
         self.assertEqual(preview["sample"][0]["tier_id"], self.gold_tier.id)
         self.assertIn("last_active", preview["sample"][0])
         self.assertTrue(preview["sample"][0]["last_active"])
@@ -368,9 +377,49 @@ class TestPortalBroadcast(TransactionCase):
         ).preview_audience()
         self.assertEqual(bare_preview["count"], 1)
         self.assertFalse(bare_preview["sample"][0]["birth_date"])
+        self.assertIsNone(bare_preview["sample"][0]["birthday"])
+        self.assertIsNone(bare_preview["sample"][0]["birthday_month"])
+        self.assertIsNone(bare_preview["sample"][0]["age"])
         self.assertFalse(bare_preview["sample"][0]["tier_id"])
         self.assertFalse(bare_preview["sample"][0]["phone_masked"])
         self.assertIn("last_active", bare_preview["sample"][0])
+        # Default/first partner currency still yields a numeric balance (0.0).
+        self.assertEqual(bare_preview["sample"][0]["point_balance"], 0.0)
+        self.assertEqual(bare_preview["sample"][0]["points_currency_name"], self.currency.name)
+
+    def test_preview_sample_filterable_columns_use_balance_helper(self):
+        """Sample point_balance must match the shared filter-balance helper."""
+        self.env["crm.user.point"].create({
+            "name": "earn",
+            "admin_note": "earn",
+            "value": 120,
+            "type": "earn",
+            "given_date": fields.Datetime.now(),
+            "currency_id": self.currency.id,
+            "user_id": self.bob.id,
+        })
+        self.env["crm.user.point"].create({
+            "name": "burn",
+            "admin_note": "burn",
+            "value": 20,
+            "type": "burn",
+            "given_date": fields.Datetime.now(),
+            "currency_id": self.currency.id,
+            "user_id": self.bob.id,
+        })
+        draft = self._draft(
+            seg_member_ids=[(6, 0, [self.bob.id])],
+            seg_points_currency_id=self.currency.id,
+            send_line=False,
+        )
+        balances = draft._points_balance_map_for_ids([self.bob.id], self.currency)
+        self.assertEqual(balances[self.bob.id], 100.0)
+        sample = draft.preview_audience()["sample"][0]
+        self.assertEqual(sample["point_balance"], 100.0)
+        self.assertEqual(sample["points_currency_name"], self.currency.name)
+        self.assertEqual(sample["birthday"], "1995-01-20")
+        self.assertEqual(sample["birthday_month"], 1)
+        self.assertEqual(sample["gender"], "M")
 
     def test_preview_sample_includes_last_active_from_write_date_and_activity(self):
         """Preview sample last_active matches filter definition (write_date / point / coupon)."""
@@ -1413,9 +1462,34 @@ class TestPortalBroadcast(TransactionCase):
         self.assertGreaterEqual(counts["scheduled"], 2)
         self.assertGreaterEqual(counts["sent"], 1)
         self.assertEqual(counts["sent"], counts["done"])
+        for key in (
+            "all",
+            "scheduled",
+            "sent",
+            "cancelled",
+            "pending",
+            "running",
+            "failed",
+        ):
+            self.assertIn(key, counts)
         self.assertEqual(Broadcast.portal_state_from_status("scheduled"), "scheduled")
         self.assertEqual(Broadcast.portal_state_from_status("sent"), "done")
         self.assertIsNone(Broadcast.portal_state_from_status("all"))
+        # Empty / whitespace / omitted-style values must mean "all".
+        self.assertIsNone(Broadcast.portal_state_from_status(None))
+        self.assertIsNone(Broadcast.portal_state_from_status(""))
+        self.assertIsNone(Broadcast.portal_state_from_status("   "))
+        self.assertIsNone(Broadcast.portal_state_from_status("undefined"))
+        # Common aliases used by portal tabs / clients.
+        self.assertEqual(Broadcast.portal_state_from_status("completed"), "done")
+        self.assertEqual(Broadcast.portal_state_from_status("canceled"), "cancelled")
+        self.assertEqual(Broadcast.portal_state_from_status("sending"), "running")
+        self.assertEqual(
+            Broadcast.portal_state_from_status("active"),
+            ("pending", "running"),
+        )
+        with self.assertRaises(ValidationError):
+            Broadcast.portal_state_from_status("not-a-real-status")
 
     def _tiny_jpeg_base64(self):
         buf = io.BytesIO()

@@ -299,28 +299,36 @@ class PortalBroadcastsController(http.Controller):
             domain.append(("source", "=", source))
 
         model = request.env["partner.broadcast"].sudo()
-        status_raw = kwargs.get("status") or kwargs.get("state")
+        # Prefer explicit status/state query params; treat blank/whitespace as all.
+        status_raw = kwargs.get("status")
+        if status_raw in (None, False, ""):
+            status_raw = kwargs.get("state")
         try:
             state_filter = model.portal_state_from_status(status_raw)
         except ValidationError as error:
             return json_response({"error": "validation_error", "message": str(error)}, status=400)
-        if state_filter:
+        if isinstance(state_filter, (list, tuple)):
+            domain.append(("state", "in", list(state_filter)))
+        elif state_filter:
             domain.append(("state", "=", state_filter))
 
         limit = self._parse_int(kwargs.get("limit")) or 20
         offset = self._parse_int(kwargs.get("offset")) or 0
-        if state_filter == "scheduled":
+        if state_filter == "scheduled" or state_filter == ("scheduled",):
             order = "scheduled_at asc, id asc"
         else:
             order = "create_date desc, id desc"
 
+        # status_counts is intentionally computed without the tab status filter so
+        # badge numbers stay correct on every tab.
+        status_counts = model.portal_status_counts_for_partner(
+            partner, source=source or None
+        )
         broadcasts = model.search(domain, limit=limit, offset=offset, order=order)
         return json_response({
             "broadcasts": [b.serialize_for_portal() for b in broadcasts],
             "total": model.search_count(domain),
-            "status_counts": model.portal_status_counts_for_partner(
-                partner, source=source or None
-            ),
+            "status_counts": status_counts,
             "can_broadcast": partner.has_line_channel_access_token(),
         })
 

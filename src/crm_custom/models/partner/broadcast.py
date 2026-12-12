@@ -22,15 +22,19 @@ BROADCAST_RECIPIENT_CHUNK = LINE_MULTICAST_MAX_RECIPIENTS
 BROADCAST_MAX_CHUNKS_PER_RUN = 10
 SCHEDULE_MIN_LEAD = timedelta(minutes=1)
 SCHEDULE_MAX_BATCH = 50
-# Portal "status" filter aliases → model state values.
+# Portal "status" filter aliases → model state value(s).
+# A string means one state; a tuple means OR across those states.
 PORTAL_STATUS_TO_STATE = {
     "scheduled": "scheduled",
     "pending": "pending",
     "running": "running",
     "sending": "running",
     "processing": "pending",
+    "active": ("pending", "running"),
     "sent": "done",
     "done": "done",
+    "completed": "done",
+    "complete": "done",
     "failed": "failed",
     "cancelled": "cancelled",
     "canceled": "cancelled",
@@ -402,6 +406,36 @@ class PartnerBroadcast(models.Model):
         )
         return [row[0] for row in self.env.cr.fetchall()]
 
+    def _points_balance_map_for_ids(self, user_ids, currency):
+        """Batch-compute point balances with the same formula as the filter query.
+
+        balance = SUM(earn) - SUM(transfer|burn) for ``currency``. Members with no
+        point rows get ``0.0`` (matching ``COALESCE(bal.balance, 0)`` in the filter).
+        """
+        if not user_ids or not currency:
+            return {}
+        ids = list(user_ids)
+        self.env.cr.execute(
+            """
+            SELECT u.id,
+                   COALESCE(bal.balance, 0) AS balance
+            FROM crm_user u
+            LEFT JOIN (
+                SELECT user_id,
+                       COALESCE(SUM(CASE WHEN type = 'earn' THEN value ELSE 0 END), 0)
+                     - COALESCE(SUM(CASE WHEN type IN ('transfer', 'burn') THEN value ELSE 0 END), 0)
+                       AS balance
+                FROM crm_user_point
+                WHERE currency_id = %s
+                  AND user_id = ANY(%s)
+                GROUP BY user_id
+            ) bal ON bal.user_id = u.id
+            WHERE u.id = ANY(%s)
+            """,
+            [currency.id, ids, ids],
+        )
+        return {row[0]: float(row[1] or 0) for row in self.env.cr.fetchall()}
+
     def _filter_ids_by_points_balance(self, user_ids):
         """Filter by computed point balance for seg_points_currency_id.
 
@@ -423,35 +457,43 @@ class PartnerBroadcast(models.Model):
         if min_sql is None and max_sql is None:
             return user_ids
 
-        self.env.cr.execute(
-            """
-            SELECT u.id
-            FROM crm_user u
-            LEFT JOIN (
-                SELECT user_id,
-                       COALESCE(SUM(CASE WHEN type = 'earn' THEN value ELSE 0 END), 0)
-                     - COALESCE(SUM(CASE WHEN type IN ('transfer', 'burn') THEN value ELSE 0 END), 0)
-                       AS balance
-                FROM crm_user_point
-                WHERE currency_id = %s
-                  AND user_id = ANY(%s)
-                GROUP BY user_id
-            ) bal ON bal.user_id = u.id
-            WHERE u.id = ANY(%s)
-              AND (%s::float IS NULL OR COALESCE(bal.balance, 0) >= %s::float)
-              AND (%s::float IS NULL OR COALESCE(bal.balance, 0) <= %s::float)
-            """,
-            [
-                currency.id,
-                list(user_ids),
-                list(user_ids),
-                min_sql,
-                min_sql,
-                max_sql,
-                max_sql,
-            ],
-        )
-        return [row[0] for row in self.env.cr.fetchall()]
+        balance_map = self._points_balance_map_for_ids(user_ids, currency)
+        filtered = []
+        for user_id in user_ids:
+            balance = balance_map.get(user_id, 0.0)
+            if min_sql is not None and balance < float(min_sql):
+                continue
+            if max_sql is not None and balance > float(max_sql):
+                continue
+            filtered.append(user_id)
+        return filtered
+
+    def _preview_points_currency(self):
+        """Currency used for preview sample point_balance columns.
+
+        Prefers the filter currency (``seg_points_currency_id`` / requested
+        ``points_currency_id``). Falls back to the partner's default currency,
+        then the first currency, otherwise empty.
+        """
+        self.ensure_one()
+        if self.seg_points_currency_id:
+            return self.seg_points_currency_id
+        partner = self.partner_id
+        if not partner:
+            return self.env["crm.partner.currency"].browse()
+        return partner.currency_ids.filtered("is_default")[:1] or partner.currency_ids[:1]
+
+    @staticmethod
+    def _age_from_birth_date(birth_date, today=None):
+        if not birth_date:
+            return None
+        if today is None:
+            today = date.today()
+        if isinstance(birth_date, str):
+            birth_date = fields.Date.to_date(birth_date)
+        if not birth_date:
+            return None
+        return relativedelta(today, birth_date).years
 
     def _resolve_audience_ids(self):
         self.ensure_one()
@@ -481,27 +523,61 @@ class PartnerBroadcast(models.Model):
         sample = user_model.browse(sample_ids)
         # One batched SQL for sample last_active (same GREATEST definition as filters).
         last_active_map = self._last_active_map_for_ids(sample_ids)
+        points_currency = self._preview_points_currency()
+        balance_map = self._points_balance_map_for_ids(sample_ids, points_currency)
+        points_currency_name = points_currency.name if points_currency else None
+        today = fields.Date.context_today(self)
         return {
             "count": count,
             "last_active_definition": LAST_ACTIVE_DEFINITION,
             "sample": [
-                {
-                    "id": user.id,
-                    "display_name": user.display_name,
-                    "gender": user.gender or False,
-                    "birth_date": fields.Date.to_string(user.birth_date) if user.birth_date else False,
-                    "tier": user.tier_id.name if user.tier_id else False,
-                    "tier_id": user.tier_id.id if user.tier_id else False,
-                    "phone_masked": self._mask_phone(user.phone),
-                    "line_user_id": user.line_user_id or False,
-                    "last_active": (
-                        fields.Datetime.to_string(last_active_map.get(user.id))
-                        if last_active_map.get(user.id)
-                        else False
+                self._serialize_preview_sample_row(
+                    user,
+                    last_active=last_active_map.get(user.id),
+                    point_balance=(
+                        balance_map.get(user.id, 0.0) if points_currency else None
                     ),
-                }
+                    points_currency_name=points_currency_name,
+                    today=today,
+                )
                 for user in sample
             ],
+        }
+
+    def _serialize_preview_sample_row(
+        self,
+        user,
+        last_active=None,
+        point_balance=None,
+        points_currency_name=None,
+        today=None,
+    ):
+        """Serialize one preview sample member, including filterable columns."""
+        birth_date = user.birth_date or None
+        birthday = fields.Date.to_string(birth_date) if birth_date else None
+        birthday_month = birth_date.month if birth_date else None
+        registered_at = self._datetime_to_iso_z(user.create_date) or None
+        return {
+            "id": user.id,
+            "display_name": user.display_name,
+            "name": user.display_name,
+            "gender": user.gender or None,
+            "birth_date": birthday or False,
+            "birthday": birthday,
+            "birthday_month": birthday_month,
+            "age": self._age_from_birth_date(birth_date, today=today),
+            "tier": user.tier_id.name if user.tier_id else False,
+            "tier_id": user.tier_id.id if user.tier_id else False,
+            "phone_masked": self._mask_phone(user.phone),
+            "line_user_id": user.line_user_id or False,
+            "last_active": (
+                fields.Datetime.to_string(last_active) if last_active else False
+            ),
+            "point_balance": point_balance,
+            "points_currency_name": points_currency_name,
+            "registered_at": registered_at,
+            "phone_verified": bool(user.is_phone_verified),
+            "email_verified": bool(user.is_email_verified),
         }
 
     @staticmethod
@@ -1372,6 +1448,12 @@ class PartnerBroadcast(models.Model):
 
     @api.model
     def portal_status_counts_for_partner(self, partner, source=None):
+        """Tab badge counts across the partner's broadcasts (never status-filtered).
+
+        Always returns keys the portal tabs expect: ``all``, ``scheduled``,
+        ``sent`` (covers model state ``done``), ``cancelled``, ``pending``,
+        ``running``, ``failed``. ``done`` is kept as an alias equal to ``sent``.
+        """
         domain = [("partner_id", "=", partner.id)]
         if source in ("manual", "birthday_auto", "rule_manual", "rule_auto"):
             domain.append(("source", "=", source))
@@ -1394,20 +1476,29 @@ class PartnerBroadcast(models.Model):
                 counts[state] = count
             if state == "done":
                 counts["sent"] = count
+        # Mirror sent/done so either portal tab key stays accurate.
+        counts["sent"] = counts["done"]
         return counts
 
     @api.model
     def portal_state_from_status(self, status):
-        """Map portal status query values to a model state, or None for all/empty."""
+        """Map portal status query values to model state(s), or None for all/empty.
+
+        Returns:
+            None: no state filter (all / omitted / whitespace)
+            str: single model state
+            tuple[str, ...]: OR filter across multiple model states (e.g. active)
+        """
         if status in (None, False, ""):
             return None
         key = str(status).strip().lower()
-        if key in ("all", "*"):
+        if not key or key in ("all", "*", "undefined", "null", "none"):
             return None
         mapped = PORTAL_STATUS_TO_STATE.get(key)
         if not mapped:
             raise ValidationError(
-                "status ไม่ถูกต้อง ใช้ได้: scheduled, pending, running, sent, done, failed, cancelled, all"
+                "status ไม่ถูกต้อง ใช้ได้: scheduled, pending, running, sent, done, "
+                "failed, cancelled, all"
             )
         return mapped
 
