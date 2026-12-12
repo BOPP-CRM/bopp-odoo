@@ -1,3 +1,4 @@
+import base64
 import json
 
 from odoo import http
@@ -146,12 +147,25 @@ class PortalBroadcastsController(http.Controller):
                 "sufficient": coupon.available_code_count >= preview["count"],
             }
 
+        default_cta = draft._default_reward_cta() or False
+        bubble_preview = False
+        if vals.get("bubble_config") or (vals.get("message_type") == "bubble"):
+            try:
+                resolved_bubble = draft._bubble_config_with_reward_cta()
+                if resolved_bubble:
+                    bubble_preview = resolved_bubble
+            except ValidationError:
+                bubble_preview = False
+
         return json_response({
             "count": preview["count"],
             "sample": preview["sample"],
             "coupon_pool": coupon_pool,
             "last_active_definition": preview.get("last_active_definition"),
             "can_broadcast": True,
+            "default_cta": default_cta,
+            "default_reward_cta": partner.serialize_default_reward_cta_urls(),
+            "bubble": bubble_preview,
         })
 
     @http.route("/api/portal/broadcasts", type="http", auth="public", methods=["POST"], csrf=False, cors="*")
@@ -178,6 +192,53 @@ class PortalBroadcastsController(http.Controller):
             return json_response({"error": "validation_error", "message": str(error)}, status=400)
 
         return json_response({"broadcast": broadcast.serialize_for_portal()}, status=201)
+
+    @http.route(
+        "/api/portal/broadcasts/upload-image",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def upload_broadcast_image(self, **kwargs):
+        """Upload a public HTTPS hero image for Broadcast Flex bubbles.
+
+        Accepts multipart/form-data (``file`` or ``image``) or JSON
+        (``image_base64`` / ``image``). Gated by portal admin auth + Channel
+        Access Token (``can_broadcast``). Returns ``{"url": "https://..."}``.
+        """
+        portal_user, auth_error = get_portal_admin_from_request()
+        if auth_error:
+            return auth_error
+        partner = portal_user.crm_partner_id.sudo()
+        gate_error = self._broadcast_token_gate(partner)
+        if gate_error:
+            return gate_error
+
+        image_data, input_error = self._read_broadcast_image_input()
+        if input_error:
+            return input_error
+
+        try:
+            url = partner.upload_broadcast_hero_image(image_data)
+        except ValidationError as error:
+            request.env.cr.rollback()
+            return json_response({"error": "validation_error", "message": str(error)}, status=400)
+        except Exception:  # noqa: BLE001 - surface storage failures as 400
+            request.env.cr.rollback()
+            return json_response(
+                {"error": "upload_failed", "message": "อัปโหลดรูปภาพไม่สำเร็จ"},
+                status=400,
+            )
+
+        if not url or not str(url).startswith("https://"):
+            return json_response(
+                {"error": "upload_failed", "message": "อัปโหลดรูปภาพไม่สำเร็จ"},
+                status=400,
+            )
+
+        return json_response({"url": url}, status=201)
 
     @http.route("/api/portal/broadcasts", type="http", auth="public", methods=["GET"], csrf=False, cors="*")
     def list_broadcasts(self, **kwargs):
@@ -342,6 +403,58 @@ class PortalBroadcastsController(http.Controller):
             },
             status=403,
         )
+
+    def _read_broadcast_image_input(self):
+        """Return ``(image_base64_or_bytes, error_response)`` for hero upload.
+
+        Accepts multipart/form-data (``file`` / ``image``) or JSON
+        (``image_base64`` / ``image`` data-URI or raw base64).
+        """
+        files = request.httprequest.files
+        if files:
+            upload = files.get("file") or files.get("image")
+            if not upload:
+                return None, json_response(
+                    {
+                        "error": "invalid_request",
+                        "message": "กรุณาแนบไฟล์รูปภาพ (field: file หรือ image)",
+                    },
+                    status=400,
+                )
+            raw = upload.read()
+            if not raw:
+                return None, json_response(
+                    {"error": "invalid_request", "message": "ไฟล์รูปภาพว่างเปล่า"},
+                    status=400,
+                )
+            content_type = (getattr(upload, "content_type", None) or "").lower()
+            if content_type and content_type not in (
+                "image/jpeg",
+                "image/jpg",
+                "image/png",
+                "image/webp",
+                "application/octet-stream",
+            ):
+                return None, json_response(
+                    {
+                        "error": "validation_error",
+                        "message": "รองรับเฉพาะไฟล์ JPEG, PNG หรือ WEBP",
+                    },
+                    status=400,
+                )
+            return base64.b64encode(raw), None
+
+        payload = self._parse_json_payload()
+        data = payload.get("image_base64") or payload.get("image")
+        if not data or not str(data).strip():
+            return None, json_response(
+                {
+                    "error": "invalid_request",
+                    "message": "กรุณาส่ง image_base64 หรือแนบไฟล์รูปภาพ (multipart field: file)",
+                },
+                status=400,
+            )
+        return data, None
 
     def _broadcast_vals_from_payload(self, partner, payload, require_name):
         payload = dict(payload or {})

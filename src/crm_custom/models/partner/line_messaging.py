@@ -1,5 +1,7 @@
 import json
 import logging
+import os
+from urllib.parse import quote
 
 import requests
 
@@ -12,6 +14,12 @@ LINE_API_BASE_URL = "https://api.line.me"
 LINE_MULTICAST_MAX_RECIPIENTS = 500
 LINE_MAX_MESSAGES_PER_REQUEST = 5
 LINE_REQUEST_TIMEOUT = 30
+
+# Member CRM routes (bopp-crm app/[clientId]/...).
+MEMBER_COUPON_MY_PATH = "/coupon/my"
+MEMBER_POINT_HISTORY_PATH = "/history"
+DEFAULT_COUPON_CTA_LABEL = "ดูคูปองของฉัน"
+DEFAULT_POINTS_CTA_LABEL = "ดู Point ของฉัน"
 
 
 class LineRateLimited(Exception):
@@ -52,8 +60,10 @@ class PartnerLineMessaging(models.Model):
 
     def _is_line_messaging_ready_safe(self):
         self.ensure_one()
-        # Sending still requires the messaging toggle to be enabled in addition to a token.
-        return bool(self.line_messaging_enabled and self.has_line_channel_access_token())
+        # Source of truth for send/preflight matches can_broadcast / Portal menu gate:
+        # a non-empty Channel Access Token is enough. Do not require the separate
+        # line_messaging_enabled toggle (admins often only paste the token).
+        return self.has_line_channel_access_token()
 
     def _line_messaging_headers(self):
         self.ensure_one()
@@ -232,6 +242,62 @@ class PartnerLineMessaging(models.Model):
             "token_masked": f"...{token[-4:]}" if len(token) >= 4 else bool(token),
         }
 
+    def get_member_app_base_url(self):
+        """Absolute member CRM base for this partner: FRONTEND_PATH/<slug> or LIFF root.
+
+        Matches bopp-crm routes under app/[clientId]/... and the LIFF endpoint
+        pattern used by redeem QR links (endpoint = FRONTEND_PATH/<slug>).
+        """
+        self.ensure_one()
+        slug = (self.slug or "").strip()
+        frontend = (os.getenv("FRONTEND_PATH") or "").rstrip("/")
+        if frontend and slug:
+            return f"{frontend}/{quote(slug, safe='')}"
+
+        liff_id = (self.partner_line_liff_id or "").strip()
+        if liff_id:
+            # Path after the LIFF id is relative to the configured endpoint URL.
+            return f"https://liff.line.me/{quote(liff_id, safe='')}"
+        return ""
+
+    def get_default_reward_cta(self, reward_type, coupon_id=None):
+        """Default Flex CTA label/URL when a coupon or points reward is attached.
+
+        - coupon → member My Coupons page (`/<slug>/coupon/my`)
+        - points → member Point History page (`/<slug>/history`)
+        """
+        self.ensure_one()
+        base = self.get_member_app_base_url()
+        if not base:
+            return False
+
+        reward_type = (reward_type or "").strip().lower()
+        if reward_type == "coupon":
+            # Granted coupons land in My Coupons; coupon_id is accepted for API symmetry
+            # but the member-facing page is the list (specific user-coupon ids are unknown
+            # until after grant).
+            _ = coupon_id
+            return {
+                "cta_label": DEFAULT_COUPON_CTA_LABEL,
+                "cta_url": f"{base}{MEMBER_COUPON_MY_PATH}",
+                "reward_type": "coupon",
+            }
+        if reward_type == "points":
+            return {
+                "cta_label": DEFAULT_POINTS_CTA_LABEL,
+                "cta_url": f"{base}{MEMBER_POINT_HISTORY_PATH}",
+                "reward_type": "points",
+            }
+        return False
+
+    def serialize_default_reward_cta_urls(self):
+        """Static coupon/points CTA defaults for Portal Live Preview prefills."""
+        self.ensure_one()
+        return {
+            "coupon": self.get_default_reward_cta("coupon") or False,
+            "points": self.get_default_reward_cta("points") or False,
+        }
+
     def serialize_portal_broadcast_flags(self):
         """Minimal partner flags for /api/portal/me and login (never includes the token)."""
         self.ensure_one()
@@ -240,4 +306,5 @@ class PartnerLineMessaging(models.Model):
             "has_line_channel_access_token": has_token,
             "can_broadcast": has_token,
             "line_messaging_enabled": bool(self.line_messaging_enabled),
+            "default_reward_cta": self.serialize_default_reward_cta_urls(),
         }

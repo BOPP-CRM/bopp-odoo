@@ -8,6 +8,7 @@ from odoo import api, fields, models
 from odoo.exceptions import ValidationError
 
 from .flex_bubble import (
+    apply_default_reward_cta,
     build_reward_highlight,
     bubble_config_to_flex_payload,
     extract_alt_text,
@@ -460,6 +461,27 @@ class PartnerBroadcast(models.Model):
             )
         return ""
 
+    def _default_reward_cta(self):
+        """Partner member-app CTA for the attached reward, or False when none/unresolvable."""
+        self.ensure_one()
+        partner = self.partner_id
+        if not partner:
+            return False
+        if self.include_coupon and self.coupon_id:
+            return partner.get_default_reward_cta("coupon", coupon_id=self.coupon_id.id)
+        if self.include_points and self.point_value:
+            return partner.get_default_reward_cta("points")
+        return False
+
+    def _bubble_config_with_reward_cta(self, config=None):
+        """Return bubble config with empty CTA filled from the attached reward page."""
+        self.ensure_one()
+        if config is None:
+            config = self._parsed_bubble_config() or {}
+        if not isinstance(config, dict):
+            return config
+        return apply_default_reward_cta(config, self._default_reward_cta())
+
     def _prepare_message_content(self):
         """Compile bubble builder into flex_payload when needed; return message args."""
         self.ensure_one()
@@ -471,6 +493,7 @@ class PartnerBroadcast(models.Model):
             config = self._parsed_bubble_config()
             if not config:
                 raise ValidationError("กรุณาระบุ bubble configuration")
+            config = self._bubble_config_with_reward_cta(config)
             fallback_hero = ""
             if self.include_coupon and self.coupon_id and self.coupon_id.image:
                 fallback_hero = self.coupon_id.image
@@ -481,9 +504,10 @@ class PartnerBroadcast(models.Model):
             )
             if not (message_text or "").strip():
                 message_text = extract_alt_text(config)
-            # Persist compiled payload for history / retries.
+            # Persist compiled payload (incl. auto CTA) for history / retries.
             if self.id and isinstance(self.id, int):
                 self.with_context(skip_broadcast_content_prepare=True).write({
+                    "bubble_config": json.dumps(config, ensure_ascii=False),
                     "flex_payload": flex_payload,
                     "message_text": message_text,
                 })
