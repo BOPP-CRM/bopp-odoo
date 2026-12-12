@@ -223,7 +223,9 @@ class TestPortalBroadcast(TransactionCase):
 
     def test_filter_by_last_active_inactive_days(self):
         # Force Bob's activity into the past via write_date SQL update.
-        old = fields.Datetime.now() - timedelta(days=40)
+        # This path previously 500'd: unbound last_active_from stayed False and
+        # PostgreSQL rejected False::timestamp in the last-active SQL.
+        old = fields.Datetime.subtract(fields.Datetime.now(), days=40)
         self.env.cr.execute(
             "UPDATE crm_user SET write_date = %s WHERE id = %s",
             [old, self.bob.id],
@@ -232,6 +234,181 @@ class TestPortalBroadcast(TransactionCase):
         draft = self._draft(seg_inactive_days=30, seg_member_ids=[(6, 0, [self.alice.id, self.bob.id])])
         users = draft._resolve_audience()
         self.assertEqual(users, self.bob)
+
+        # Portal repro: inactive_days=7 with no member_ids / date bounds (full partner audience).
+        preview = self._draft(seg_inactive_days=7, send_line=False).preview_audience()
+        self.assertEqual(preview["count"], 1)
+        self.assertEqual(preview["sample"][0]["id"], self.bob.id)
+        self.assertIn("last_active_definition", preview)
+
+    def test_filter_by_last_active_from_and_to_bounds(self):
+        """One-sided and two-sided last_active bounds must execute real SQL (no False::timestamp)."""
+        now = fields.Datetime.now()
+        old = fields.Datetime.subtract(now, days=40)
+        recent = fields.Datetime.subtract(now, days=2)
+        self.env.cr.execute(
+            "UPDATE crm_user SET write_date = %s WHERE id = %s",
+            [old, self.bob.id],
+        )
+        self.env.cr.execute(
+            "UPDATE crm_user SET write_date = %s WHERE id = %s",
+            [recent, self.alice.id],
+        )
+        self.env.invalidate_all()
+        members = [self.alice.id, self.bob.id]
+
+        only_to = self._draft(
+            seg_last_active_to=fields.Datetime.subtract(now, days=7),
+            seg_member_ids=[(6, 0, members)],
+        )._resolve_audience()
+        self.assertEqual(only_to, self.bob)
+
+        only_from = self._draft(
+            seg_last_active_from=fields.Datetime.subtract(now, days=7),
+            seg_member_ids=[(6, 0, members)],
+        )._resolve_audience()
+        self.assertEqual(only_from, self.alice)
+
+        both = self._draft(
+            seg_last_active_from=fields.Datetime.subtract(now, days=50),
+            seg_last_active_to=fields.Datetime.subtract(now, days=7),
+            seg_member_ids=[(6, 0, members)],
+        )._resolve_audience()
+        self.assertEqual(both, self.bob)
+
+    def test_last_active_bounds_sql_params_are_none_not_false(self):
+        draft = self._draft(seg_inactive_days=7)
+        active_from, active_to = draft._last_active_bounds()
+        self.assertIsNone(active_from)
+        self.assertIsNotNone(active_to)
+        self.assertNotEqual(active_from, False)
+        self.assertNotEqual(active_to, False)
+
+    def test_last_active_uses_point_given_date_and_coupon_acquired_date(self):
+        """Lock real PostgreSQL column names used by last-active SQL (given_date / acquired_date / user_id)."""
+        now = fields.Datetime.now()
+        stale = fields.Datetime.subtract(now, days=40)
+        # Make Alice look inactive via write_date, then revive her with a recent point grant.
+        self.env.cr.execute(
+            "UPDATE crm_user SET write_date = %s WHERE id = %s",
+            [stale, self.alice.id],
+        )
+        self.env.invalidate_all()
+        self.env["crm.user.point"].create({
+            "name": "recent activity",
+            "admin_note": "activity",
+            "value": 1,
+            "type": "earn",
+            "given_date": fields.Datetime.subtract(now, days=1),
+            "currency_id": self.currency.id,
+            "user_id": self.alice.id,
+        })
+        inactive = self._draft(
+            seg_inactive_days=7,
+            seg_member_ids=[(6, 0, [self.alice.id])],
+        )._resolve_audience()
+        self.assertFalse(inactive)
+
+        recent = self._draft(
+            seg_last_active_from=fields.Datetime.subtract(now, days=3),
+            seg_member_ids=[(6, 0, [self.alice.id])],
+        )._resolve_audience()
+        self.assertEqual(recent, self.alice)
+
+        # Coupon acquired_date is also a last-active signal (column must exist).
+        self.env.cr.execute(
+            "UPDATE crm_user SET write_date = %s WHERE id = %s",
+            [stale, self.bob.id],
+        )
+        self.env.invalidate_all()
+        self.coupon.grant_to_user(self.bob, "activity probe")
+        bob_coupon = self.env["crm.user.coupon"].search([("user_id", "=", self.bob.id)], limit=1)
+        self.assertTrue(bob_coupon.acquired_date)
+        bob_recent = self._draft(
+            seg_last_active_from=fields.Datetime.subtract(now, days=1),
+            seg_member_ids=[(6, 0, [self.bob.id])],
+        )._resolve_audience()
+        self.assertEqual(bob_recent, self.bob)
+
+    def test_preview_audience_with_tier_points_birth_month_and_members(self):
+        """Exercise preview + filter SQL together (same path as POST /preview)."""
+        self.env["crm.user.point"].create({
+            "name": "seed",
+            "admin_note": "seed",
+            "value": 80,
+            "type": "earn",
+            "given_date": fields.Datetime.now(),
+            "currency_id": self.currency.id,
+            "user_id": self.alice.id,
+        })
+        # Null-safe sample fields: member without phone / birth / tier must not crash.
+        bare = self._user("Bare", "O", self.base_tier, birth_date="1999-01-01")
+        bare.write({"phone": False, "birth_date": False, "tier_id": False})
+
+        preview = self._draft(
+            seg_birth_month=7,
+            seg_tier_ids=[(6, 0, self.gold_tier.ids)],
+            seg_points_currency_id=self.currency.id,
+            seg_points_min=50,
+            seg_points_max=100,
+            seg_member_ids=[(6, 0, [self.alice.id, self.bob.id, self.cara.id, bare.id])],
+        ).with_context(broadcast_points_filter=True).preview_audience()
+        self.assertEqual(preview["count"], 1)
+        self.assertEqual(preview["sample"][0]["id"], self.alice.id)
+        self.assertEqual(preview["sample"][0]["birth_date"], "1990-07-10")
+        self.assertEqual(preview["sample"][0]["tier_id"], self.gold_tier.id)
+
+        bare_preview = self._draft(
+            seg_member_ids=[(6, 0, [bare.id])],
+            send_line=False,
+            require_line_user_id=False,
+        ).preview_audience()
+        self.assertEqual(bare_preview["count"], 1)
+        self.assertFalse(bare_preview["sample"][0]["birth_date"])
+        self.assertFalse(bare_preview["sample"][0]["tier_id"])
+        self.assertFalse(bare_preview["sample"][0]["phone_masked"])
+
+    def test_broadcast_vals_datetime_and_inactive_days_from_portal_aliases(self):
+        """Controller payload parsing must accept filters.inactive_days and clean empty datetimes."""
+        from odoo.addons.crm_custom.controllers.portal.broadcasts import PortalBroadcastsController
+
+        controller = PortalBroadcastsController()
+        with patch(
+            "odoo.addons.crm_custom.controllers.portal.broadcasts.request"
+        ) as mock_request:
+            mock_request.env = self.env
+            vals, _points = controller._broadcast_vals_from_payload(
+                self.partner,
+                {
+                    "send_line": False,
+                    "filters": {
+                        "inactive_days": 7,
+                        "last_active_from": "",
+                        "last_active_to": None,
+                        "tier_ids": [self.gold_tier.id],
+                        "member_ids": [self.alice.id],
+                        "birth_month": 7,
+                        "points_min": "",
+                        "points_max": None,
+                        "signup_from": "",
+                        "signup_to": "",
+                    },
+                },
+                require_name=False,
+            )
+        self.assertEqual(vals["seg_inactive_days"], 7)
+        self.assertNotIn("seg_last_active_from", vals)
+        self.assertNotIn("seg_last_active_to", vals)
+        self.assertNotIn("seg_signup_from", vals)
+        self.assertNotIn("seg_points_min", vals)
+        self.assertEqual(vals["seg_birth_month"], 7)
+        self.assertEqual(vals["seg_tier_ids"], [(6, 0, [self.gold_tier.id])])
+        self.assertEqual(vals["seg_member_ids"], [(6, 0, [self.alice.id])])
+
+        draft = self.env["partner.broadcast"].sudo().new(vals)
+        preview = draft.preview_audience()
+        self.assertIsInstance(preview["count"], int)
+        self.assertIn("sample", preview)
 
     # ------------------------------------------------------------------
     # Flex bubble builder

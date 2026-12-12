@@ -1,7 +1,7 @@
 import base64
 import json
 
-from odoo import http
+from odoo import fields, http
 from odoo.exceptions import ValidationError
 from odoo.http import request
 
@@ -130,32 +130,32 @@ class PortalBroadcastsController(http.Controller):
         payload = self._parse_json_payload()
         try:
             vals, points_filter = self._broadcast_vals_from_payload(partner, payload, require_name=False)
+            broadcast_model = request.env["partner.broadcast"].sudo()
+            if points_filter:
+                broadcast_model = broadcast_model.with_context(broadcast_points_filter=True)
+            draft = broadcast_model.new(vals)
+            preview = draft.preview_audience()
+
+            coupon_pool = False
+            if payload.get("include_coupon") and vals.get("coupon_id"):
+                coupon = request.env["partner.coupon"].sudo().browse(vals["coupon_id"])
+                coupon_pool = {
+                    "available": coupon.available_code_count,
+                    "sufficient": coupon.available_code_count >= preview["count"],
+                }
+
+            default_cta = draft._default_reward_cta() or False
+            bubble_preview = False
+            if vals.get("bubble_config") or (vals.get("message_type") == "bubble"):
+                try:
+                    resolved_bubble = draft._bubble_config_with_reward_cta()
+                    if resolved_bubble:
+                        bubble_preview = resolved_bubble
+                except ValidationError:
+                    bubble_preview = False
         except ValidationError as error:
+            request.env.cr.rollback()
             return json_response({"error": "validation_error", "message": str(error)}, status=400)
-
-        broadcast_model = request.env["partner.broadcast"].sudo()
-        if points_filter:
-            broadcast_model = broadcast_model.with_context(broadcast_points_filter=True)
-        draft = broadcast_model.new(vals)
-        preview = draft.preview_audience()
-
-        coupon_pool = False
-        if payload.get("include_coupon") and vals.get("coupon_id"):
-            coupon = request.env["partner.coupon"].sudo().browse(vals["coupon_id"])
-            coupon_pool = {
-                "available": coupon.available_code_count,
-                "sufficient": coupon.available_code_count >= preview["count"],
-            }
-
-        default_cta = draft._default_reward_cta() or False
-        bubble_preview = False
-        if vals.get("bubble_config") or (vals.get("message_type") == "bubble"):
-            try:
-                resolved_bubble = draft._bubble_config_with_reward_cta()
-                if resolved_bubble:
-                    bubble_preview = resolved_bubble
-            except ValidationError:
-                bubble_preview = False
 
         return json_response({
             "count": preview["count"],
@@ -509,11 +509,27 @@ class PortalBroadcastsController(http.Controller):
                 vals[int_field] = parsed
 
         for float_field in ("point_value", "seg_points_min", "seg_points_max"):
-            if float_field in vals and vals[float_field] not in (None, ""):
+            if vals.get(float_field) in (None, ""):
+                vals.pop(float_field, None)
+            elif float_field in vals:
                 try:
                     vals[float_field] = float(vals[float_field])
                 except (TypeError, ValueError) as error:
                     raise ValidationError(f"{float_field} ต้องเป็นตัวเลข") from error
+
+        for dt_field in (
+            "seg_signup_from",
+            "seg_signup_to",
+            "seg_last_active_from",
+            "seg_last_active_to",
+        ):
+            if vals.get(dt_field) in (None, ""):
+                vals.pop(dt_field, None)
+            elif dt_field in vals:
+                parsed_dt = self._parse_datetime(vals[dt_field])
+                if parsed_dt is None:
+                    raise ValidationError(f"{dt_field} ต้องเป็นวันที่/เวลาที่ถูกต้อง")
+                vals[dt_field] = parsed_dt
 
         points_filter = (
             "seg_points_min" in vals
@@ -641,3 +657,15 @@ class PortalBroadcastsController(http.Controller):
             return int(value)
         except (TypeError, ValueError):
             return None
+
+    def _parse_datetime(self, value):
+        """Parse portal datetime payloads into naive UTC datetimes, or None if empty."""
+        if value in (None, False, ""):
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        try:
+            parsed = fields.Datetime.to_datetime(value)
+        except (TypeError, ValueError) as error:
+            raise ValidationError("รูปแบบวันที่/เวลาไม่ถูกต้อง") from error
+        return parsed

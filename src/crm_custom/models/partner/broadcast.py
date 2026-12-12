@@ -243,13 +243,19 @@ class PartnerBroadcast(models.Model):
         return domain
 
     def _last_active_bounds(self):
-        """Return (from_dt, to_dt) for last-active filtering, or (None, None)."""
+        """Return (from_dt, to_dt) for last-active filtering, or (None, None).
+
+        Unset Odoo Datetime fields are ``False``; callers that bind SQL params
+        MUST use ``None`` (NULL) — ``False::timestamp`` raises in PostgreSQL and
+        was the cause of HTTP 500 on preview with only ``inactive_days`` set.
+        """
         self.ensure_one()
-        active_from = self.seg_last_active_from
-        active_to = self.seg_last_active_to
+        # Normalize False/""/str → datetime|None so bounds are SQL-safe and comparable.
+        active_from = fields.Datetime.to_datetime(self.seg_last_active_from) if self.seg_last_active_from else None
+        active_to = fields.Datetime.to_datetime(self.seg_last_active_to) if self.seg_last_active_to else None
         if self.seg_inactive_days and self.seg_inactive_days > 0:
             # Inactive for N+ days means last activity at or before (now - N days).
-            cutoff = fields.Datetime.now() - timedelta(days=self.seg_inactive_days)
+            cutoff = fields.Datetime.subtract(fields.Datetime.now(), days=self.seg_inactive_days)
             if active_to:
                 active_to = min(active_to, cutoff)
             else:
@@ -260,9 +266,10 @@ class PartnerBroadcast(models.Model):
         """Keep only members whose derived last_active falls in [from, to]."""
         self.ensure_one()
         active_from, active_to = self._last_active_bounds()
-        if not user_ids or (not active_from and not active_to):
+        if not user_ids or (active_from is None and active_to is None):
             return user_ids
 
+        # Pass None (SQL NULL), never False — see _last_active_bounds docstring.
         self.env.cr.execute(
             """
             SELECT u.id
