@@ -1,7 +1,8 @@
 import json
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
+from dateutil import parser as dateutil_parser
 from dateutil.relativedelta import relativedelta
 
 from odoo import api, fields, models
@@ -19,6 +20,21 @@ _logger = logging.getLogger(__name__)
 
 BROADCAST_RECIPIENT_CHUNK = LINE_MULTICAST_MAX_RECIPIENTS
 BROADCAST_MAX_CHUNKS_PER_RUN = 10
+SCHEDULE_MIN_LEAD = timedelta(minutes=1)
+SCHEDULE_MAX_BATCH = 50
+# Portal "status" filter aliases → model state values.
+PORTAL_STATUS_TO_STATE = {
+    "scheduled": "scheduled",
+    "pending": "pending",
+    "running": "running",
+    "sending": "running",
+    "processing": "pending",
+    "sent": "done",
+    "done": "done",
+    "failed": "failed",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+}
 
 _ANY = "any"
 _GENDER_SELECTION = [(_ANY, "ทั้งหมด"), ("M", "ชาย"), ("F", "หญิง"), ("O", "อื่นๆ")]
@@ -57,6 +73,7 @@ class PartnerBroadcast(models.Model):
     state = fields.Selection(
         [
             ("draft", "Draft"),
+            ("scheduled", "Scheduled"),
             ("pending", "Pending"),
             ("running", "Running"),
             ("done", "Done"),
@@ -68,6 +85,12 @@ class PartnerBroadcast(models.Model):
         required=True,
         index=True,
         tracking=True,
+    )
+    scheduled_at = fields.Datetime(
+        string="Scheduled At",
+        index=True,
+        tracking=True,
+        help="UTC datetime when a scheduled broadcast should start. Empty for immediate jobs.",
     )
     dry_run = fields.Boolean(string="Dry Run", default=False)
     source = fields.Selection(
@@ -628,10 +651,127 @@ class PartnerBroadcast(models.Model):
                 raise ValidationError("จำนวนพอยต์ต้องมากกว่า 0")
 
     # ------------------------------------------------------------------
+    # Scheduling helpers
+    # ------------------------------------------------------------------
+    @api.model
+    def _datetime_to_iso_z(self, value):
+        """Format a naive-UTC Odoo datetime as ISO-8601 with a trailing Z."""
+        if not value:
+            return False
+        if isinstance(value, str):
+            value = fields.Datetime.to_datetime(value)
+        if not isinstance(value, datetime):
+            return False
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @api.model
+    def parse_schedule_datetime(self, value):
+        """Parse ISO-8601 (with optional offset / Z) into naive UTC datetime."""
+        if value in (None, False, ""):
+            raise ValidationError("กรุณาระบุเวลาที่ต้องการตั้งเวลาส่ง")
+        if isinstance(value, datetime):
+            parsed = value
+        else:
+            text = str(value).strip()
+            if not text:
+                raise ValidationError("กรุณาระบุเวลาที่ต้องการตั้งเวลาส่ง")
+            try:
+                parsed = dateutil_parser.isoparse(text)
+            except (TypeError, ValueError) as error:
+                try:
+                    parsed = fields.Datetime.to_datetime(text)
+                except (TypeError, ValueError) as inner:
+                    raise ValidationError(
+                        "รูปแบบวันเวลาไม่ถูกต้อง กรุณาใช้ ISO-8601 เช่น 2026-12-20T10:00:00+07:00"
+                    ) from inner
+                if parsed is None:
+                    raise ValidationError(
+                        "รูปแบบวันเวลาไม่ถูกต้อง กรุณาใช้ ISO-8601 เช่น 2026-12-20T10:00:00+07:00"
+                    ) from error
+        if getattr(parsed, "tzinfo", None) is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
+
+    @api.model
+    def validate_schedule_datetime(self, value, *, require_future=True):
+        parsed = self.parse_schedule_datetime(value)
+        if require_future:
+            earliest = fields.Datetime.now() + SCHEDULE_MIN_LEAD
+            if parsed < earliest:
+                raise ValidationError(
+                    "เวลาที่กำหนดต้องเป็นอนาคตอย่างน้อย 1 นาที"
+                )
+        return parsed
+
+    @api.model
+    def normalize_schedule_times(self, scheduled_at=None, scheduled_times=None):
+        """Return a de-duplicated list of future UTC datetimes (max SCHEDULE_MAX_BATCH)."""
+        raw_values = []
+        if scheduled_times not in (None, False, ""):
+            if not isinstance(scheduled_times, (list, tuple)):
+                raise ValidationError("scheduled_times ต้องเป็น array ของวันเวลา")
+            raw_values.extend(list(scheduled_times))
+        if scheduled_at not in (None, False, ""):
+            raw_values.append(scheduled_at)
+        if not raw_values:
+            return []
+        if len(raw_values) > SCHEDULE_MAX_BATCH:
+            raise ValidationError(
+                f"ตั้งเวลาส่งได้สูงสุด {SCHEDULE_MAX_BATCH} รายการต่อครั้ง"
+            )
+        normalized = []
+        seen = set()
+        for raw in raw_values:
+            parsed = self.validate_schedule_datetime(raw, require_future=True)
+            key = fields.Datetime.to_string(parsed)
+            if key in seen:
+                continue
+            seen.add(key)
+            normalized.append(parsed)
+        return normalized
+
+    def _validate_for_schedule(self):
+        """Light validation at schedule-time (full preflight runs when due)."""
+        self.ensure_one()
+        if self.send_line:
+            self._ensure_partner_can_broadcast()
+            self._validate_content()
+        if self.include_coupon and self.include_points:
+            raise ValidationError("เลือกได้เพียงคูปองหรือพอยต์อย่างใดอย่างหนึ่งต่อ Broadcast")
+        if self.include_coupon:
+            if not self.coupon_id:
+                raise ValidationError("กรุณาเลือกคูปองที่จะแจก")
+            if self.coupon_id.partner_id != self.partner_id:
+                raise ValidationError("คูปองต้องอยู่ภายใต้ Partner เดียวกัน")
+        if self.include_points:
+            if not self.point_currency_id:
+                raise ValidationError("กรุณาเลือกสกุลเงินพอยต์")
+            if self.point_currency_id.partner_id != self.partner_id:
+                raise ValidationError("สกุลเงินพอยต์ต้องอยู่ภายใต้ Partner เดียวกัน")
+            if not self.point_value or self.point_value <= 0:
+                raise ValidationError("จำนวนพอยต์ต้องมากกว่า 0")
+        if not self.scheduled_at:
+            raise ValidationError("กรุณาระบุเวลาที่ต้องการตั้งเวลาส่ง")
+
+    def action_reschedule(self, scheduled_at):
+        """Update scheduled_at for a still-scheduled broadcast. Returns self."""
+        self.ensure_one()
+        if self.state != "scheduled":
+            raise ValidationError(
+                "ไม่สามารถเลื่อนเวลาได้ เพราะ Broadcast นี้ไม่ได้รอส่งแล้ว "
+                f"(สถานะปัจจุบัน: {self.state})"
+            )
+        parsed = self.validate_schedule_datetime(scheduled_at, require_future=True)
+        self.write({"scheduled_at": parsed})
+        return self
+
+    # ------------------------------------------------------------------
     # Job lifecycle
     # ------------------------------------------------------------------
     @api.model
-    def start_broadcast_for_partner(self, partner, vals, portal_user=None):
+    def start_broadcast_for_partner(self, partner, vals, portal_user=None, scheduled_at=None):
         vals = dict(vals or {})
         vals["partner_id"] = partner.id
         vals["source"] = "manual"
@@ -642,6 +782,22 @@ class PartnerBroadcast(models.Model):
             raise ValidationError(
                 "ยังไม่ได้ตั้งค่า Channel Access Token ของ LINE กรุณาเชื่อมต่อก่อนส่ง Broadcast"
             )
+
+        if scheduled_at:
+            parsed = self.validate_schedule_datetime(scheduled_at, require_future=True)
+            vals["scheduled_at"] = parsed
+            vals["state"] = "scheduled"
+            broadcast = self.create(vals)
+            try:
+                broadcast._validate_for_schedule()
+            except ValidationError as error:
+                broadcast.write({
+                    "state": "failed",
+                    "preflight_error": str(error),
+                    "finished_at": fields.Datetime.now(),
+                })
+                raise
+            return broadcast
 
         active = self.search([
             ("partner_id", "=", partner.id),
@@ -655,6 +811,24 @@ class PartnerBroadcast(models.Model):
         users = broadcast._resolve_audience()
         broadcast._launch(users)
         return broadcast
+
+    @api.model
+    def schedule_broadcasts_for_partner(
+        self, partner, vals, scheduled_times, portal_user=None
+    ):
+        """Create one independent scheduled broadcast per datetime."""
+        times = self.normalize_schedule_times(scheduled_times=scheduled_times)
+        if not times:
+            raise ValidationError("กรุณาระบุเวลาที่ต้องการตั้งเวลาส่ง")
+        broadcasts = self.env["partner.broadcast"]
+        for when in times:
+            broadcasts |= self.start_broadcast_for_partner(
+                partner,
+                vals,
+                portal_user=portal_user,
+                scheduled_at=when,
+            )
+        return broadcasts
 
     @api.model
     def _create_broadcast_job(
@@ -741,13 +915,119 @@ class PartnerBroadcast(models.Model):
                 cron._trigger()
 
     @api.model
+    def _partner_has_active_send_job(self, partner_id, exclude_id=None):
+        domain = [
+            ("partner_id", "=", partner_id),
+            ("source", "=", "manual"),
+            ("state", "in", ["pending", "running"]),
+        ]
+        if exclude_id:
+            domain.append(("id", "!=", exclude_id))
+        return bool(self.search(domain, limit=1))
+
+    @api.model
+    def _cron_claim_due_scheduled_ids(self, limit=20):
+        """Lock due scheduled rows so overlapping crons never double-launch."""
+        now = fields.Datetime.to_string(fields.Datetime.now())
+        self.env.cr.execute(
+            """
+            SELECT id
+              FROM partner_broadcast
+             WHERE state = 'scheduled'
+               AND scheduled_at IS NOT NULL
+               AND scheduled_at <= %s
+             ORDER BY scheduled_at ASC, id ASC
+             LIMIT %s
+             FOR UPDATE SKIP LOCKED
+            """,
+            (now, limit),
+        )
+        return [row[0] for row in self.env.cr.fetchall()]
+
+    def _launch_due_scheduled(self):
+        """Transition a claimed scheduled job into the normal pending pipeline."""
+        self.ensure_one()
+        if self.state != "scheduled":
+            return False
+        if self._partner_has_active_send_job(self.partner_id.id, exclude_id=self.id):
+            # Leave scheduled for a later cron tick so we never double-run per partner.
+            return False
+        users = self._resolve_audience()
+        self._launch(users)
+        return True
+
+    @api.model
+    def _cron_launch_due_scheduled(self, limit=20):
+        job_ids = self._cron_claim_due_scheduled_ids(limit=limit)
+        for job_id in job_ids:
+            job = self.browse(job_id)
+            try:
+                if not job.exists() or job.state != "scheduled":
+                    continue
+                job._launch_due_scheduled()
+            except ValidationError as error:
+                _logger.info(
+                    "Broadcast scheduled job %s failed preflight: %s",
+                    job_id,
+                    error,
+                )
+                # `_launch` already marks failed for preflight; ensure commit path.
+                if not self.env.context.get("broadcast_no_commit"):
+                    try:
+                        self.env.cr.commit()
+                    except Exception:  # noqa: BLE001
+                        _logger.exception(
+                            "Broadcast scheduled job %s commit after preflight fail",
+                            job_id,
+                        )
+            except Exception:
+                _logger.exception("Broadcast scheduled job %s launch failed", job_id)
+                try:
+                    self.env.cr.rollback()
+                except Exception:  # noqa: BLE001
+                    _logger.exception(
+                        "Broadcast scheduled job %s rollback failed", job_id
+                    )
+                try:
+                    failed = self.browse(job_id)
+                    if failed.exists() and failed.state == "scheduled":
+                        failed.write({
+                            "state": "failed",
+                            "finished_at": fields.Datetime.now(),
+                            "last_error": "Scheduled broadcast launch failed; see server logs",
+                        })
+                        if not self.env.context.get("broadcast_no_commit"):
+                            self.env.cr.commit()
+                except Exception:  # noqa: BLE001
+                    _logger.exception(
+                        "Broadcast scheduled job %s could not mark failed", job_id
+                    )
+
+    @api.model
     def _cron_process_pending_jobs(self):
+        # 1) Promote due scheduled jobs (with row locks), then 2) drain pending/running.
+        self._cron_launch_due_scheduled()
         jobs = self.search([
             ("state", "in", ["pending", "running"]),
         ], order="create_date asc", limit=10)
         for job in jobs:
             job_id = job.id
             try:
+                # Re-check under row lock so overlapping crons never double-process.
+                self.env.cr.execute(
+                    """
+                    SELECT id, state
+                      FROM partner_broadcast
+                     WHERE id = %s
+                       AND state IN ('pending', 'running')
+                     FOR UPDATE SKIP LOCKED
+                    """,
+                    (job_id,),
+                )
+                locked = self.env.cr.fetchone()
+                if not locked:
+                    continue
+                job = self.browse(job_id)
                 job._process_batch()
             except Exception:
                 _logger.exception("Broadcast job %s failed", job_id)
@@ -957,8 +1237,23 @@ class PartnerBroadcast(models.Model):
 
     def action_cancel(self):
         for record in self:
-            if record.state in ("pending", "running"):
-                record.write({"state": "cancelled", "finished_at": fields.Datetime.now()})
+            if record.state in ("scheduled", "pending", "running"):
+                vals = {"state": "cancelled", "finished_at": fields.Datetime.now()}
+                record.write(vals)
+
+    def cancel_for_portal(self):
+        """Cancel if still cancellable; raise ValidationError with Thai message otherwise."""
+        self.ensure_one()
+        if self.state == "cancelled":
+            raise ValidationError("Broadcast นี้ถูกยกเลิกไปแล้ว")
+        if self.state in ("done", "failed"):
+            raise ValidationError("ไม่สามารถยกเลิกได้ เพราะ Broadcast นี้ส่งไปแล้วหรือจบการทำงานแล้ว")
+        if self.state not in ("scheduled", "pending", "running"):
+            raise ValidationError(
+                f"ไม่สามารถยกเลิก Broadcast ในสถานะ {self.state} ได้"
+            )
+        self.action_cancel()
+        return self
 
     # ------------------------------------------------------------------
     # Serialization
@@ -1059,9 +1354,10 @@ class PartnerBroadcast(models.Model):
             "line_failed": self.line_failed,
             "preflight_error": self.preflight_error or False,
             "last_error": self.last_error or False,
-            "started_at": fields.Datetime.to_string(self.started_at) if self.started_at else False,
-            "finished_at": fields.Datetime.to_string(self.finished_at) if self.finished_at else False,
-            "create_date": fields.Datetime.to_string(self.create_date),
+            "scheduled_at": self._datetime_to_iso_z(self.scheduled_at),
+            "started_at": self._datetime_to_iso_z(self.started_at),
+            "finished_at": self._datetime_to_iso_z(self.finished_at),
+            "create_date": self._datetime_to_iso_z(self.create_date),
             "created_by": created_by,
         }
 
@@ -1073,6 +1369,47 @@ class PartnerBroadcast(models.Model):
             ("state", "in", ["pending", "running"]),
         ], order="create_date desc", limit=1)
         return job.serialize_for_portal() if job else False
+
+    @api.model
+    def portal_status_counts_for_partner(self, partner, source=None):
+        domain = [("partner_id", "=", partner.id)]
+        if source in ("manual", "birthday_auto", "rule_manual", "rule_auto"):
+            domain.append(("source", "=", source))
+        counts = {
+            "all": 0,
+            "scheduled": 0,
+            "pending": 0,
+            "running": 0,
+            "sent": 0,
+            "done": 0,
+            "failed": 0,
+            "cancelled": 0,
+        }
+        grouped = self.read_group(domain, ["__count"], ["state"], lazy=False)
+        for group in grouped:
+            state = group.get("state")
+            count = group.get("__count") or group.get("state_count") or 0
+            counts["all"] += count
+            if state in counts:
+                counts[state] = count
+            if state == "done":
+                counts["sent"] = count
+        return counts
+
+    @api.model
+    def portal_state_from_status(self, status):
+        """Map portal status query values to a model state, or None for all/empty."""
+        if status in (None, False, ""):
+            return None
+        key = str(status).strip().lower()
+        if key in ("all", "*"):
+            return None
+        mapped = PORTAL_STATUS_TO_STATE.get(key)
+        if not mapped:
+            raise ValidationError(
+                "status ไม่ถูกต้อง ใช้ได้: scheduled, pending, running, sent, done, failed, cancelled, all"
+            )
+        return mapped
 
     # ------------------------------------------------------------------
     # Constraints

@@ -184,6 +184,28 @@ class PortalBroadcastsController(http.Controller):
             broadcast_model = request.env["partner.broadcast"].sudo()
             if points_filter:
                 broadcast_model = broadcast_model.with_context(broadcast_points_filter=True)
+
+            schedule_times = broadcast_model.normalize_schedule_times(
+                scheduled_at=payload.get("scheduled_at"),
+                scheduled_times=payload.get("scheduled_times"),
+            )
+            if schedule_times:
+                broadcasts = broadcast_model.schedule_broadcasts_for_partner(
+                    partner,
+                    vals,
+                    schedule_times,
+                    portal_user=portal_user,
+                )
+                serialized = [b.serialize_for_portal() for b in broadcasts]
+                return json_response(
+                    {
+                        "broadcast": serialized[0],
+                        "broadcasts": serialized,
+                        "scheduled_count": len(serialized),
+                    },
+                    status=201,
+                )
+
             broadcast = broadcast_model.start_broadcast_for_partner(
                 partner, vals, portal_user=portal_user
             )
@@ -276,14 +298,29 @@ class PortalBroadcastsController(http.Controller):
         if source in ("manual", "birthday_auto", "rule_manual", "rule_auto"):
             domain.append(("source", "=", source))
 
+        model = request.env["partner.broadcast"].sudo()
+        status_raw = kwargs.get("status") or kwargs.get("state")
+        try:
+            state_filter = model.portal_state_from_status(status_raw)
+        except ValidationError as error:
+            return json_response({"error": "validation_error", "message": str(error)}, status=400)
+        if state_filter:
+            domain.append(("state", "=", state_filter))
+
         limit = self._parse_int(kwargs.get("limit")) or 20
         offset = self._parse_int(kwargs.get("offset")) or 0
+        if state_filter == "scheduled":
+            order = "scheduled_at asc, id asc"
+        else:
+            order = "create_date desc, id desc"
 
-        model = request.env["partner.broadcast"].sudo()
-        broadcasts = model.search(domain, limit=limit, offset=offset, order="create_date desc")
+        broadcasts = model.search(domain, limit=limit, offset=offset, order=order)
         return json_response({
             "broadcasts": [b.serialize_for_portal() for b in broadcasts],
             "total": model.search_count(domain),
+            "status_counts": model.portal_status_counts_for_partner(
+                partner, source=source or None
+            ),
             "can_broadcast": partner.has_line_channel_access_token(),
         })
 
@@ -322,6 +359,53 @@ class PortalBroadcastsController(http.Controller):
             data["recipients_total"] = recipient_model.search_count(rdomain)
         return json_response({"broadcast": data})
 
+    @http.route(
+        "/api/portal/broadcasts/<int:broadcast_id>",
+        type="http",
+        auth="public",
+        methods=["PATCH", "PUT"],
+        csrf=False,
+        cors="*",
+    )
+    def update_broadcast(self, broadcast_id, **kwargs):
+        portal_user, auth_error = get_portal_admin_from_request()
+        if auth_error:
+            return auth_error
+        partner = portal_user.crm_partner_id.sudo()
+        broadcast = request.env["partner.broadcast"].sudo().search([
+            ("id", "=", broadcast_id),
+            ("partner_id", "=", partner.id),
+        ], limit=1)
+        if not broadcast:
+            return json_response({"error": "not_found", "message": "ไม่พบ Broadcast ดังกล่าว"}, status=404)
+
+        payload = self._parse_json_payload()
+        if "scheduled_at" not in payload:
+            return json_response(
+                {
+                    "error": "validation_error",
+                    "message": "กรุณาระบุ scheduled_at เพื่อเลื่อนเวลาส่ง",
+                },
+                status=400,
+            )
+        if broadcast.state != "scheduled":
+            return json_response(
+                {
+                    "error": "conflict",
+                    "message": "ไม่สามารถเลื่อนเวลาได้ เพราะ Broadcast นี้ไม่ได้รอส่งแล้ว "
+                    f"(สถานะปัจจุบัน: {broadcast.state})",
+                },
+                status=409,
+            )
+        try:
+            broadcast.action_reschedule(payload.get("scheduled_at"))
+        except ValidationError as error:
+            request.env.cr.rollback()
+            message = str(error)
+            status = 409 if "ไม่ได้รอส่ง" in message else 400
+            return json_response({"error": "validation_error", "message": message}, status=status)
+        return json_response({"broadcast": broadcast.serialize_for_portal()})
+
     @http.route("/api/portal/broadcasts/<int:broadcast_id>/cancel", type="http", auth="public", methods=["POST"], csrf=False, cors="*")
     def cancel_broadcast(self, broadcast_id, **kwargs):
         portal_user, auth_error = get_portal_admin_from_request()
@@ -334,7 +418,14 @@ class PortalBroadcastsController(http.Controller):
         ], limit=1)
         if not broadcast:
             return json_response({"error": "not_found", "message": "ไม่พบ Broadcast ดังกล่าว"}, status=404)
-        broadcast.action_cancel()
+        try:
+            broadcast.cancel_for_portal()
+        except ValidationError as error:
+            request.env.cr.rollback()
+            return json_response(
+                {"error": "conflict", "message": str(error)},
+                status=409,
+            )
         return json_response({"broadcast": broadcast.serialize_for_portal()})
 
     # ------------------------------------------------------------------
