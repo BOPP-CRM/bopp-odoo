@@ -357,6 +357,8 @@ class TestPortalBroadcast(TransactionCase):
         self.assertEqual(preview["sample"][0]["id"], self.alice.id)
         self.assertEqual(preview["sample"][0]["birth_date"], "1990-07-10")
         self.assertEqual(preview["sample"][0]["tier_id"], self.gold_tier.id)
+        self.assertIn("last_active", preview["sample"][0])
+        self.assertTrue(preview["sample"][0]["last_active"])
 
         bare_preview = self._draft(
             seg_member_ids=[(6, 0, [bare.id])],
@@ -367,6 +369,60 @@ class TestPortalBroadcast(TransactionCase):
         self.assertFalse(bare_preview["sample"][0]["birth_date"])
         self.assertFalse(bare_preview["sample"][0]["tier_id"])
         self.assertFalse(bare_preview["sample"][0]["phone_masked"])
+        self.assertIn("last_active", bare_preview["sample"][0])
+
+    def test_preview_sample_includes_last_active_from_write_date_and_activity(self):
+        """Preview sample last_active matches filter definition (write_date / point / coupon)."""
+        now = fields.Datetime.now()
+        stale_write = fields.Datetime.subtract(now, days=40)
+        only_write = fields.Datetime.subtract(now, days=10)
+        point_given = fields.Datetime.subtract(now, days=2)
+
+        # Alice: stale write_date, revived by newer point given_date.
+        self.env.cr.execute(
+            "UPDATE crm_user SET write_date = %s WHERE id = %s",
+            [stale_write, self.alice.id],
+        )
+        self.env["crm.user.point"].create({
+            "name": "preview last_active point",
+            "admin_note": "preview",
+            "value": 1,
+            "type": "earn",
+            "given_date": point_given,
+            "currency_id": self.currency.id,
+            "user_id": self.alice.id,
+        })
+
+        # Bob: only write_date (no points / coupons) drives last_active.
+        self.env.cr.execute(
+            "UPDATE crm_user SET write_date = %s WHERE id = %s",
+            [only_write, self.bob.id],
+        )
+        self.env.invalidate_all()
+
+        preview = self._draft(
+            seg_member_ids=[(6, 0, [self.alice.id, self.bob.id])],
+            send_line=False,
+        ).preview_audience()
+        by_id = {row["id"]: row for row in preview["sample"]}
+        self.assertEqual(set(by_id), {self.alice.id, self.bob.id})
+
+        alice_last = by_id[self.alice.id]["last_active"]
+        bob_last = by_id[self.bob.id]["last_active"]
+        self.assertEqual(alice_last, fields.Datetime.to_string(point_given))
+        self.assertEqual(bob_last, fields.Datetime.to_string(only_write))
+        self.assertNotEqual(alice_last, fields.Datetime.to_string(stale_write))
+
+        # Batched map helper must agree with sample serialization (no N+1).
+        mapped = self._draft()._last_active_map_for_ids([self.alice.id, self.bob.id])
+        self.assertEqual(
+            fields.Datetime.to_string(mapped[self.alice.id]),
+            alice_last,
+        )
+        self.assertEqual(
+            fields.Datetime.to_string(mapped[self.bob.id]),
+            bob_last,
+        )
 
     def test_broadcast_vals_datetime_and_inactive_days_from_portal_aliases(self):
         """Controller payload parsing must accept filters.inactive_days and clean empty datetimes."""
@@ -618,49 +674,60 @@ class TestPortalBroadcast(TransactionCase):
 
     # ------------------------------------------------------------------
     # Reward CTA defaults (coupon → /coupon/my, points → /history)
+    # Prefer LIFF when partner_line_liff_id is set so CTAs open in LIFF browser.
     # ------------------------------------------------------------------
-    def test_default_reward_cta_urls_for_coupon_and_points(self):
+    def test_default_reward_cta_prefers_liff_when_liff_id_set(self):
+        """With liff_id set, CTAs must use liff.line.me even if FRONTEND_PATH is set."""
+        liff_id = "1234567-abcdef"
+        self.partner.partner_line_liff_id = liff_id
         frontend = "https://crm-dev.bopp.digital"
+        expected_coupon = f"https://liff.line.me/{liff_id}/coupon/my"
+        expected_points = f"https://liff.line.me/{liff_id}/history"
+
+        with patch.dict("os.environ", {"FRONTEND_PATH": frontend}):
+            coupon_cta = self.partner.get_default_reward_cta("coupon", coupon_id=self.coupon.id)
+            points_cta = self.partner.get_default_reward_cta("points")
+            flags = self.partner.serialize_portal_broadcast_flags()
+            default_cta = self._draft(
+                include_coupon=True,
+                coupon_id=self.coupon.id,
+            )._default_reward_cta()
+
+        self.assertEqual(coupon_cta["cta_label"], DEFAULT_COUPON_CTA_LABEL)
+        self.assertEqual(coupon_cta["cta_url"], expected_coupon)
+        self.assertEqual(points_cta["cta_label"], DEFAULT_POINTS_CTA_LABEL)
+        self.assertEqual(points_cta["cta_url"], expected_points)
+        self.assertEqual(flags["default_reward_cta"]["coupon"]["cta_url"], expected_coupon)
+        self.assertEqual(flags["default_reward_cta"]["points"]["cta_url"], expected_points)
+        self.assertEqual(default_cta["cta_url"], expected_coupon)
+        # Slug must NOT appear after liff_id (endpoint already includes /{slug}).
+        self.assertNotIn(self.partner.slug, expected_coupon)
+        self.assertNotIn(frontend, expected_coupon)
+
+    def test_default_reward_cta_falls_back_to_frontend_when_liff_id_unset(self):
+        """Without liff_id, CTAs use FRONTEND_PATH/<slug>/... web URLs."""
+        self.partner.partner_line_liff_id = False
+        frontend = "https://crm-dev.bopp.digital"
+        expected_coupon = f"{frontend}/{self.partner.slug}/coupon/my"
+        expected_points = f"{frontend}/{self.partner.slug}/history"
+
         with patch.dict("os.environ", {"FRONTEND_PATH": frontend}):
             coupon_cta = self.partner.get_default_reward_cta("coupon", coupon_id=self.coupon.id)
             points_cta = self.partner.get_default_reward_cta("points")
             flags = self.partner.serialize_portal_broadcast_flags()
 
         self.assertEqual(coupon_cta["cta_label"], DEFAULT_COUPON_CTA_LABEL)
-        self.assertEqual(
-            coupon_cta["cta_url"],
-            f"{frontend}/{self.partner.slug}/coupon/my",
-        )
+        self.assertEqual(coupon_cta["cta_url"], expected_coupon)
         self.assertEqual(points_cta["cta_label"], DEFAULT_POINTS_CTA_LABEL)
-        self.assertEqual(
-            points_cta["cta_url"],
-            f"{frontend}/{self.partner.slug}/history",
-        )
-        self.assertEqual(flags["default_reward_cta"]["coupon"]["cta_url"], coupon_cta["cta_url"])
-        self.assertEqual(flags["default_reward_cta"]["points"]["cta_url"], points_cta["cta_url"])
-
-    def test_default_reward_cta_falls_back_to_liff_when_no_frontend_path(self):
-        self.partner.partner_line_liff_id = "1234567-abcdef"
-        real_getenv = os.getenv
-
-        def getenv_no_frontend(key, default=None):
-            if key == "FRONTEND_PATH":
-                return ""
-            return real_getenv(key, default)
-
-        with patch(
-            "odoo.addons.crm_custom.models.partner.line_messaging.os.getenv",
-            side_effect=getenv_no_frontend,
-        ):
-            coupon_cta = self.partner.get_default_reward_cta("coupon")
-        self.assertEqual(
-            coupon_cta["cta_url"],
-            "https://liff.line.me/1234567-abcdef/coupon/my",
-        )
+        self.assertEqual(points_cta["cta_url"], expected_points)
+        self.assertEqual(flags["default_reward_cta"]["coupon"]["cta_url"], expected_coupon)
+        self.assertEqual(flags["default_reward_cta"]["points"]["cta_url"], expected_points)
 
     def test_bubble_auto_fills_coupon_cta_url(self):
+        liff_id = "1234567-abcdef"
+        self.partner.partner_line_liff_id = liff_id
         frontend = "https://crm-dev.bopp.digital"
-        expected_url = f"{frontend}/{self.partner.slug}/coupon/my"
+        expected_url = f"https://liff.line.me/{liff_id}/coupon/my"
         with patch.dict("os.environ", {"FRONTEND_PATH": frontend}):
             broadcast = self.env["partner.broadcast"].create({
                 "name": "Coupon CTA Bubble",
@@ -692,8 +759,10 @@ class TestPortalBroadcast(TransactionCase):
         self.assertEqual(stored["cta_label"], DEFAULT_COUPON_CTA_LABEL)
 
     def test_bubble_auto_fills_points_cta_url(self):
+        liff_id = "1234567-abcdef"
+        self.partner.partner_line_liff_id = liff_id
         frontend = "https://crm-dev.bopp.digital"
-        expected_url = f"{frontend}/{self.partner.slug}/history"
+        expected_url = f"https://liff.line.me/{liff_id}/history"
         with patch.dict("os.environ", {"FRONTEND_PATH": frontend}):
             broadcast = self.env["partner.broadcast"].create({
                 "name": "Points CTA Bubble",
