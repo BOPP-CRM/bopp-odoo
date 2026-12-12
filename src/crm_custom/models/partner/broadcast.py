@@ -554,10 +554,12 @@ class PartnerBroadcast(models.Model):
             fallback_hero = ""
             if self.include_coupon and self.coupon_id and self.coupon_id.image:
                 fallback_hero = self.coupon_id.image
+            # Char fields are False when empty in Odoo — treat as "no hero".
+            fallback_hero_url = fallback_hero or self.attach_image_url or ""
             flex_payload = bubble_config_to_flex_payload(
                 config,
                 reward_text=self._auto_reward_text(),
-                fallback_hero_url=fallback_hero or self.attach_image_url,
+                fallback_hero_url=fallback_hero_url,
             )
             if not (message_text or "").strip():
                 message_text = extract_alt_text(config)
