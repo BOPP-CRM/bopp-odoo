@@ -53,3 +53,17 @@ def xlsx_response(content, filename, status=200):
             ("Content-Disposition", _attachment_content_disposition(filename)),
         ],
     )
+
+
+def image_bytes_response(content, content_type="image/jpeg", status=200, max_age=86400):
+    """Unauthenticated public image response (LINE Flex hero fetch)."""
+    if isinstance(content, memoryview):
+        content = content.tobytes()
+    return Response(
+        content,
+        status=status,
+        headers=[
+            ("Content-Type", content_type),
+            ("Cache-Control", f"public, max-age={int(max_age)}"),
+        ],
+    )

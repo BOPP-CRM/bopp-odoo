@@ -9,6 +9,11 @@ from botocore.exceptions import BotoCoreError, ClientError
 from odoo.exceptions import ValidationError
 from PIL import Image
 
+# LINE Flex Message hero images must be public HTTPS JPEG or PNG.
+LINE_FLEX_SAFE_FORMATS = frozenset({"JPEG", "PNG"})
+BROADCAST_HERO_MAX_BYTES = 5 * 1024 * 1024
+BROADCAST_HERO_ALLOWED_INPUT_FORMATS = frozenset({"JPEG", "PNG", "WEBP"})
+
 
 def get_s3_settings():
     return {
@@ -19,6 +24,52 @@ def get_s3_settings():
         "public_url": (os.getenv("AWS_S3_PUBLIC_URL") or "").rstrip("/"),
         "prefix": (os.getenv("AWS_S3_PREFIX") or "crm").strip("/"),
     }
+
+
+def is_s3_configured(settings=None):
+    """Return True when the minimum AWS S3 env vars are present (not validated live)."""
+    settings = settings or get_s3_settings()
+    return bool(
+        settings.get("access_key")
+        and settings.get("secret_key")
+        and settings.get("bucket")
+    )
+
+
+def get_public_backend_base_url(env=None, httprequest=None):
+    """Public HTTPS base URL for serving locally stored broadcast hero images.
+
+    Prefer ``BACKEND_PATH`` (deployment public API origin). Fall back to the
+    current HTTP request (``X-Forwarded-Proto`` / ``X-Forwarded-Host`` /
+    ``url_root``), then ``web.base.url``. LINE Flex hero URLs must be ``https://``.
+    """
+    backend = (os.getenv("BACKEND_PATH") or "").rstrip("/")
+    if backend:
+        return backend
+
+    if httprequest is not None:
+        forwarded_proto = (httprequest.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+        forwarded_host = (httprequest.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+        host = forwarded_host or (httprequest.headers.get("Host") or "").strip()
+        scheme = forwarded_proto or (getattr(httprequest, "scheme", None) or "https")
+        # TLS is usually terminated at the ingress; prefer https for public hosts.
+        if scheme == "http" and host and not host.startswith(("localhost", "127.0.0.1")):
+            scheme = "https"
+        if host:
+            return f"{scheme}://{host}".rstrip("/")
+        url_root = (getattr(httprequest, "url_root", None) or "").rstrip("/")
+        if url_root:
+            if url_root.startswith("http://") and "localhost" not in url_root and "127.0.0.1" not in url_root:
+                url_root = "https://" + url_root[len("http://"):]
+            return url_root
+
+    if env is not None:
+        base = (
+            env["ir.config_parameter"].sudo().get_param("web.base.url") or ""
+        ).rstrip("/")
+        if base:
+            return base
+    return ""
 
 
 def _validate_s3_settings(settings):
@@ -119,6 +170,105 @@ def _resize_image(image_bytes, max_width, max_height):
         extension = ".jpg"
 
     return output.getvalue(), mime_type, extension
+
+
+def prepare_broadcast_hero_image(
+    image_data,
+    max_bytes=BROADCAST_HERO_MAX_BYTES,
+):
+    """Validate broadcast hero input and return LINE Flex-safe JPEG/PNG as base64 bytes.
+
+    Accepts raw bytes, base64 (str/bytes), or data-URI base64. Allows JPEG/PNG/WEBP
+    input; WEBP is converted to JPEG so LINE Flex always renders the hero reliably.
+    """
+    if not image_data:
+        raise ValidationError("กรุณาส่งไฟล์รูปภาพ")
+
+    if isinstance(image_data, memoryview):
+        image_data = image_data.tobytes()
+
+    if isinstance(image_data, str):
+        try:
+            image_bytes = base64.b64decode(_normalize_base64_string(image_data))
+        except Exception as error:
+            raise ValidationError("รูปภาพ base64 ไม่ถูกต้อง") from error
+    elif isinstance(image_data, (bytes, bytearray)):
+        # Already binary: try as raw image first; fall back to base64 payload.
+        raw = bytes(image_data)
+        try:
+            Image.open(io.BytesIO(raw)).verify()
+            image_bytes = raw
+        except Exception:
+            try:
+                image_bytes = base64.b64decode(raw)
+            except Exception as error:
+                raise ValidationError("รูปภาพไม่ถูกต้อง") from error
+    else:
+        try:
+            image_bytes = base64.b64decode(image_data)
+        except Exception as error:
+            raise ValidationError("รูปภาพ base64 ไม่ถูกต้อง") from error
+
+    if len(image_bytes) > max_bytes:
+        raise ValidationError(_broadcast_hero_size_error(max_bytes))
+
+    try:
+        image = Image.open(io.BytesIO(image_bytes))
+        image.load()
+    except Exception as error:
+        raise ValidationError("ไฟล์นี้ไม่ใช่รูปภาพที่รองรับ") from error
+
+    image_format = (image.format or "").upper()
+    if image_format not in BROADCAST_HERO_ALLOWED_INPUT_FORMATS:
+        raise ValidationError("รองรับเฉพาะไฟล์ JPEG, PNG หรือ WEBP")
+
+    # LINE Flex only reliably renders JPEG/PNG over HTTPS.
+    if image_format == "WEBP" or image_format not in LINE_FLEX_SAFE_FORMATS:
+        if image.mode in ("RGBA", "LA", "P"):
+            # Preserve transparency by converting WEBP→PNG; opaque → JPEG.
+            has_alpha = image.mode in ("RGBA", "LA") or (
+                image.mode == "P" and "transparency" in image.info
+            )
+            if has_alpha:
+                image = image.convert("RGBA")
+                save_format = "PNG"
+            else:
+                image = image.convert("RGB")
+                save_format = "JPEG"
+        else:
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+            save_format = "JPEG"
+        output = io.BytesIO()
+        save_kwargs = {"optimize": True}
+        if save_format == "JPEG":
+            save_kwargs["quality"] = 85
+        image.save(output, format=save_format, **save_kwargs)
+        image_bytes = output.getvalue()
+    else:
+        # Re-encode through PIL so corrupt/partial payloads are rejected early.
+        if image.mode not in ("RGB", "RGBA"):
+            image = image.convert("RGB" if image_format == "JPEG" else "RGBA")
+        if image_format == "JPEG" and image.mode == "RGBA":
+            image = image.convert("RGB")
+        output = io.BytesIO()
+        save_kwargs = {"optimize": True}
+        if image_format == "JPEG":
+            save_kwargs["quality"] = 85
+        image.save(output, format=image_format, **save_kwargs)
+        image_bytes = output.getvalue()
+
+    if len(image_bytes) > max_bytes:
+        raise ValidationError(_broadcast_hero_size_error(max_bytes, after_convert=True))
+
+    return base64.b64encode(image_bytes)
+
+
+def _broadcast_hero_size_error(max_bytes, after_convert=False):
+    prefix = "ขนาดรูปภาพหลังแปลงต้องไม่เกิน" if after_convert else "ขนาดรูปภาพต้องไม่เกิน"
+    if max_bytes >= 1024 * 1024:
+        return f"{prefix} {max_bytes // (1024 * 1024)} MB"
+    return f"{prefix} {max_bytes} bytes"
 
 
 def upload_image_base64(

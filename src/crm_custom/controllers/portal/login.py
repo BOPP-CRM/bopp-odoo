@@ -108,6 +108,7 @@ class PortalLoginController(http.Controller):
                 "logo_url": partner.logo,
                 "manual_receipt_require_image": partner.portal_manual_receipt_require_image,
                 "warranty_enabled": partner.ui_warranty_enabled,
+                **partner.serialize_portal_broadcast_flags(),
             },
         })
 
@@ -130,6 +131,7 @@ class PortalLoginController(http.Controller):
                 "logo_url": partner.logo,
                 "manual_receipt_require_image": partner.portal_manual_receipt_require_image,
                 "warranty_enabled": partner.ui_warranty_enabled,
+                **partner.serialize_portal_broadcast_flags(),
             },
         })
 
