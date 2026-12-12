@@ -1199,7 +1199,226 @@ class TestPortalBroadcast(TransactionCase):
         converted = Image.open(io.BytesIO(base64.b64decode(prepared)))
         self.assertIn(converted.format, ("JPEG", "PNG"))
 
+    # ------------------------------------------------------------------
+    # Multi-schedule Broadcast
+    # ------------------------------------------------------------------
+    def _future_iso(self, minutes=10, tz_offset="+07:00"):
+        when = fields.Datetime.now() + timedelta(minutes=minutes)
+        # Emit an aware ISO string in the requested offset for portal-style payloads.
+        if tz_offset == "Z":
+            return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+        # +07:00 wall clock = UTC+7
+        local = when + timedelta(hours=7)
+        return local.strftime("%Y-%m-%dT%H:%M:%S") + tz_offset
+
+    def _schedule_vals(self, **extra):
+        vals = {
+            "name": "Scheduled Broadcast",
+            "message_type": "text",
+            "message_text": "สวัสดีตามเวลา",
+            "send_line": False,
+            "dry_run": True,
+            "seg_member_ids": [(6, 0, [self.alice.id])],
+        }
+        vals.update(extra)
+        return vals
+
+    def test_schedule_single_scheduled_at_creates_scheduled_record(self):
+        when = fields.Datetime.now() + timedelta(minutes=15)
+        broadcast = self.env["partner.broadcast"].start_broadcast_for_partner(
+            self.partner,
+            self._schedule_vals(),
+            portal_user=self.portal_admin,
+            scheduled_at=when,
+        )
+        self.assertEqual(broadcast.state, "scheduled")
+        self.assertEqual(
+            fields.Datetime.to_string(broadcast.scheduled_at),
+            fields.Datetime.to_string(when),
+        )
+        self.assertFalse(broadcast.total_recipients)
+        data = broadcast.serialize_for_portal()
+        self.assertTrue(str(data["scheduled_at"]).endswith("Z"))
+        self.assertEqual(data["state"], "scheduled")
+
+    def test_schedule_multi_scheduled_times_batch_create(self):
+        times = [
+            fields.Datetime.now() + timedelta(minutes=20),
+            fields.Datetime.now() + timedelta(minutes=40),
+            fields.Datetime.now() + timedelta(hours=2),
+        ]
+        broadcasts = self.env["partner.broadcast"].schedule_broadcasts_for_partner(
+            self.partner,
+            self._schedule_vals(name="Batch Schedule"),
+            times,
+            portal_user=self.portal_admin,
+        )
+        self.assertEqual(len(broadcasts), 3)
+        self.assertTrue(all(b.state == "scheduled" for b in broadcasts))
+        self.assertEqual(
+            sorted(fields.Datetime.to_string(b.scheduled_at) for b in broadcasts),
+            sorted(fields.Datetime.to_string(t) for t in times),
+        )
+
+    def test_schedule_rejects_past_datetime(self):
+        past = fields.Datetime.now() - timedelta(minutes=5)
+        with self.assertRaises(ValidationError) as ctx:
+            self.env["partner.broadcast"].start_broadcast_for_partner(
+                self.partner,
+                self._schedule_vals(),
+                scheduled_at=past,
+            )
+        self.assertIn("อนาคต", str(ctx.exception))
+
+        with self.assertRaises(ValidationError) as ctx:
+            self.env["partner.broadcast"].normalize_schedule_times(
+                scheduled_times=[self._future_iso(minutes=-2, tz_offset="Z")],
+            )
+        self.assertIn("อนาคต", str(ctx.exception))
+
+    def test_portal_payload_scheduled_at_and_scheduled_times(self):
+        from odoo.addons.crm_custom.controllers.portal.broadcasts import PortalBroadcastsController
+
+        controller = PortalBroadcastsController()
+        model = self.env["partner.broadcast"].sudo()
+        with patch(
+            "odoo.addons.crm_custom.controllers.portal.broadcasts.request"
+        ) as mock_request:
+            mock_request.env = self.env
+            vals, _ = controller._broadcast_vals_from_payload(
+                self.partner,
+                {
+                    "name": "Portal Schedule",
+                    "message_type": "text",
+                    "message_text": "hi",
+                    "send_line": False,
+                    "member_ids": [self.alice.id],
+                },
+                require_name=True,
+            )
+            single = model.normalize_schedule_times(
+                scheduled_at=self._future_iso(minutes=30, tz_offset="+07:00"),
+            )
+            multi = model.normalize_schedule_times(
+                scheduled_times=[
+                    self._future_iso(minutes=45, tz_offset="Z"),
+                    self._future_iso(minutes=90, tz_offset="+07:00"),
+                ],
+            )
+        self.assertEqual(len(single), 1)
+        self.assertEqual(len(multi), 2)
+        created = model.schedule_broadcasts_for_partner(
+            self.partner, vals, multi, portal_user=self.portal_admin
+        )
+        self.assertEqual(len(created), 2)
+        self.assertTrue(all(b.state == "scheduled" for b in created))
+
+    def test_cron_launches_due_scheduled_without_double_send(self):
+        Broadcast = self.env["partner.broadcast"]
+        when = fields.Datetime.now() + timedelta(minutes=30)
+        broadcast = Broadcast.start_broadcast_for_partner(
+            self.partner,
+            self._schedule_vals(
+                name="Due Cron Job",
+                dry_run=False,
+                send_line=False,
+                include_points=True,
+                point_value=7,
+                point_currency_id=self.currency.id,
+            ),
+            portal_user=self.portal_admin,
+            scheduled_at=when,
+        )
+        # Backdate so the cron considers it due (API path forbids past times).
+        broadcast.write({"scheduled_at": fields.Datetime.now() - timedelta(minutes=1)})
+
+        before_points = self.env["crm.user.point"].search_count([
+            ("user_id", "=", self.alice.id),
+            ("broadcast_id", "=", broadcast.id),
+        ])
+        Broadcast._cron_process_pending_jobs()
+        self.assertEqual(broadcast.state, "done")
+        self.assertEqual(broadcast.points_granted, 1)
+        after_first = self.env["crm.user.point"].search_count([
+            ("user_id", "=", self.alice.id),
+            ("broadcast_id", "=", broadcast.id),
+        ])
+        self.assertEqual(after_first, before_points + 1)
+
+        # Overlapping cron must not re-grant / re-send.
+        Broadcast._cron_process_pending_jobs()
+        Broadcast._cron_process_pending_jobs()
+        self.assertEqual(broadcast.state, "done")
+        self.assertEqual(
+            self.env["crm.user.point"].search_count([
+                ("user_id", "=", self.alice.id),
+                ("broadcast_id", "=", broadcast.id),
+            ]),
+            after_first,
+        )
+        self.assertEqual(broadcast.points_granted, 1)
+
+    def test_reschedule_patch_and_cancel_scheduled(self):
+        when = fields.Datetime.now() + timedelta(minutes=25)
+        broadcast = self.env["partner.broadcast"].start_broadcast_for_partner(
+            self.partner,
+            self._schedule_vals(name="Reschedule Me"),
+            portal_user=self.portal_admin,
+            scheduled_at=when,
+        )
+        new_when = fields.Datetime.now() + timedelta(hours=3)
+        broadcast.action_reschedule(new_when)
+        self.assertEqual(
+            fields.Datetime.to_string(broadcast.scheduled_at),
+            fields.Datetime.to_string(new_when),
+        )
+
+        with self.assertRaises(ValidationError):
+            broadcast.action_reschedule(fields.Datetime.now() - timedelta(minutes=1))
+
+        broadcast.cancel_for_portal()
+        self.assertEqual(broadcast.state, "cancelled")
+        with self.assertRaises(ValidationError):
+            broadcast.cancel_for_portal()
+        with self.assertRaises(ValidationError):
+            broadcast.action_reschedule(fields.Datetime.now() + timedelta(hours=1))
+
+    def test_list_status_filter_and_status_counts(self):
+        Broadcast = self.env["partner.broadcast"]
+        soon = fields.Datetime.now() + timedelta(minutes=12)
+        later = fields.Datetime.now() + timedelta(minutes=40)
+        first = Broadcast.start_broadcast_for_partner(
+            self.partner,
+            self._schedule_vals(name="Soon"),
+            scheduled_at=soon,
+        )
+        second = Broadcast.start_broadcast_for_partner(
+            self.partner,
+            self._schedule_vals(name="Later"),
+            scheduled_at=later,
+        )
+        immediate = Broadcast.start_broadcast_for_partner(
+            self.partner,
+            self._schedule_vals(name="Immediate", dry_run=True, send_line=False),
+        )
+        self.assertEqual(immediate.state, "done")
+
+        scheduled = Broadcast.search([
+            ("partner_id", "=", self.partner.id),
+            ("state", "=", "scheduled"),
+        ], order="scheduled_at asc, id asc")
+        self.assertEqual(scheduled.ids, [first.id, second.id])
+
+        counts = Broadcast.portal_status_counts_for_partner(self.partner)
+        self.assertGreaterEqual(counts["scheduled"], 2)
+        self.assertGreaterEqual(counts["sent"], 1)
+        self.assertEqual(counts["sent"], counts["done"])
+        self.assertEqual(Broadcast.portal_state_from_status("scheduled"), "scheduled")
+        self.assertEqual(Broadcast.portal_state_from_status("sent"), "done")
+        self.assertIsNone(Broadcast.portal_state_from_status("all"))
+
     def _tiny_jpeg_base64(self):
         buf = io.BytesIO()
         Image.new("RGB", (8, 8), color=(255, 128, 0)).save(buf, format="JPEG")
         return base64.b64encode(buf.getvalue())
+

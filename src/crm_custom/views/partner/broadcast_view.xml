@@ -6,14 +6,16 @@
         <field name="arch" type="xml">
             <list>
                 <field name="create_date"/>
+                <field name="scheduled_at"/>
                 <field name="name"/>
                 <field name="partner_id"/>
                 <field name="source"/>
                 <field name="state" widget="badge"
-                    decoration-info="state == 'pending'"
+                    decoration-info="state in ('pending', 'scheduled')"
                     decoration-warning="state == 'running'"
                     decoration-success="state == 'done'"
-                    decoration-danger="state == 'failed'"/>
+                    decoration-danger="state == 'failed'"
+                    decoration-muted="state == 'cancelled'"/>
                 <field name="total_recipients"/>
                 <field name="line_sent"/>
                 <field name="line_failed"/>
@@ -29,9 +31,9 @@
             <form>
                 <header>
                     <button name="action_cancel" string="Cancel" type="object"
-                        invisible="state not in ('pending', 'running')"/>
+                        invisible="state not in ('scheduled', 'pending', 'running')"/>
                     <field name="state" widget="statusbar"
-                        statusbar_visible="draft,pending,running,done"/>
+                        statusbar_visible="draft,scheduled,pending,running,done"/>
                 </header>
                 <sheet>
                     <group>
@@ -40,6 +42,7 @@
                             <field name="partner_id" readonly="1"/>
                             <field name="source" readonly="1"/>
                             <field name="dry_run" readonly="1"/>
+                            <field name="scheduled_at" readonly="1"/>
                         </group>
                         <group>
                             <field name="total_recipients" readonly="1"/>

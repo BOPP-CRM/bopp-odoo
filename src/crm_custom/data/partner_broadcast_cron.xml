@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
     <record id="ir_cron_partner_broadcast" model="ir.cron">
-        <field name="name">Partner Broadcast Processor</field>
+        <field name="name">Partner Broadcast Processor (scheduled + pending)</field>
         <field name="model_id" ref="model_partner_broadcast"/>
         <field name="state">code</field>
         <field name="code">model._cron_process_pending_jobs()</field>
