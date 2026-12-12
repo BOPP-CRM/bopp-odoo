@@ -88,11 +88,29 @@ def apply_default_reward_cta(config, default_cta):
     return merged
 
 
+def _resolve_header_text(config):
+    """Return explicit header/badge text, or "" when empty/whitespace.
+
+    Accepts ``header_text``, ``badge_text``, or string ``header``. Never invents
+    a fallback (e.g. partner.name) — callers must omit the colored Flex
+    ``header`` block entirely when this returns empty.
+    """
+    for key in ("header_text", "badge_text", "header"):
+        raw = config.get(key)
+        # Ignore nested Flex header objects; only plain text aliases count.
+        if raw is None or isinstance(raw, (dict, list, bool)):
+            continue
+        text = _clean(raw)
+        if text:
+            return text
+    return ""
+
+
 def build_flex_bubble(config, reward_text=None, fallback_hero_url=None):
     """Return a LINE Flex bubble dict from structured admin fields.
 
     Supported config keys:
-      - header_text / badge_text
+      - header_text / badge_text / header (string; omit Flex header when empty)
       - accent_color / header_color
       - hero_image_url
       - title
@@ -101,11 +119,14 @@ def build_flex_bubble(config, reward_text=None, fallback_hero_url=None):
       - cta_label / button_label
       - cta_url / button_url
       - alt_text (consumed by caller for the outer flex message)
+
+    When header text is empty/whitespace, the ``header`` key is omitted from the
+    bubble JSON so LINE does not render a colored header bar.
     """
     if not isinstance(config, dict):
         raise ValidationError("bubble ต้องเป็น object")
 
-    header_text = _clean(config.get("header_text") or config.get("badge_text"))
+    header_text = _resolve_header_text(config)
     title = _clean(config.get("title"))
     body = _clean(config.get("body") or config.get("description"))
     accent = _normalize_color(
@@ -133,6 +154,7 @@ def build_flex_bubble(config, reward_text=None, fallback_hero_url=None):
 
     bubble = {"type": "bubble"}
 
+    # Only render the colored header bar when the admin provided text.
     if header_text:
         bubble["header"] = {
             "type": "box",

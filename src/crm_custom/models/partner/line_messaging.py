@@ -243,28 +243,35 @@ class PartnerLineMessaging(models.Model):
         }
 
     def get_member_app_base_url(self):
-        """Absolute member CRM base for this partner: FRONTEND_PATH/<slug> or LIFF root.
+        """Absolute member CRM base for this partner: LIFF root or FRONTEND_PATH/<slug>.
 
-        Matches bopp-crm routes under app/[clientId]/... and the LIFF endpoint
-        pattern used by redeem QR links (endpoint = FRONTEND_PATH/<slug>).
+        Prefer ``https://liff.line.me/{liff_id}`` when ``partner_line_liff_id`` is set
+        so Broadcast CTAs open inside the LIFF browser (not LINE's external webview,
+        which rejects the LIFF SDK). The LIFF Endpoint URL is already configured as
+        ``FRONTEND_PATH/<slug>``, so slug is NOT appended after ``{liff_id}`` — paths
+        like ``/coupon/my`` are relative to that endpoint (same pattern as redeem QR
+        LIFF links). Fall back to ``FRONTEND_PATH/<slug>`` only when liff_id is unset.
         """
         self.ensure_one()
-        slug = (self.slug or "").strip()
-        frontend = (os.getenv("FRONTEND_PATH") or "").rstrip("/")
-        if frontend and slug:
-            return f"{frontend}/{quote(slug, safe='')}"
-
         liff_id = (self.partner_line_liff_id or "").strip()
         if liff_id:
             # Path after the LIFF id is relative to the configured endpoint URL.
             return f"https://liff.line.me/{quote(liff_id, safe='')}"
+
+        slug = (self.slug or "").strip()
+        frontend = (os.getenv("FRONTEND_PATH") or "").rstrip("/")
+        if frontend and slug:
+            return f"{frontend}/{quote(slug, safe='')}"
         return ""
 
     def get_default_reward_cta(self, reward_type, coupon_id=None):
         """Default Flex CTA label/URL when a coupon or points reward is attached.
 
-        - coupon → member My Coupons page (`/<slug>/coupon/my`)
-        - points → member Point History page (`/<slug>/history`)
+        - coupon → member My Coupons page (`…/coupon/my`)
+        - points → member Point History page (`…/history`)
+
+        Base is LIFF (`https://liff.line.me/{liff_id}`) when configured, else
+        ``FRONTEND_PATH/<slug>``.
         """
         self.ensure_one()
         base = self.get_member_app_base_url()

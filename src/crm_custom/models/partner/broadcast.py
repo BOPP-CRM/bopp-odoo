@@ -262,6 +262,49 @@ class PartnerBroadcast(models.Model):
                 active_to = cutoff
         return active_from, active_to
 
+    def _last_active_map_for_ids(self, user_ids):
+        """Batch-compute derived last_active per user id (same definition as filters).
+
+        last_active = GREATEST(write_date, latest point given_date, latest coupon
+        acquired_date). One SQL round-trip; empty input returns {}.
+        """
+        if not user_ids:
+            return {}
+        ids = list(user_ids)
+        self.env.cr.execute(
+            """
+            SELECT u.id,
+                   CASE
+                     WHEN GREATEST(
+                            COALESCE(u.write_date, '-infinity'::timestamp),
+                            COALESCE(p.last_point_at, '-infinity'::timestamp),
+                            COALESCE(c.last_coupon_at, '-infinity'::timestamp)
+                          ) = '-infinity'::timestamp THEN NULL
+                     ELSE GREATEST(
+                            COALESCE(u.write_date, '-infinity'::timestamp),
+                            COALESCE(p.last_point_at, '-infinity'::timestamp),
+                            COALESCE(c.last_coupon_at, '-infinity'::timestamp)
+                          )
+                   END AS last_active
+            FROM crm_user u
+            LEFT JOIN (
+                SELECT user_id, MAX(given_date) AS last_point_at
+                FROM crm_user_point
+                WHERE user_id = ANY(%s)
+                GROUP BY user_id
+            ) p ON p.user_id = u.id
+            LEFT JOIN (
+                SELECT user_id, MAX(acquired_date) AS last_coupon_at
+                FROM crm_user_coupon
+                WHERE user_id = ANY(%s)
+                GROUP BY user_id
+            ) c ON c.user_id = u.id
+            WHERE u.id = ANY(%s)
+            """,
+            [ids, ids, ids],
+        )
+        return {row[0]: row[1] for row in self.env.cr.fetchall()}
+
     def _filter_ids_by_last_active(self, user_ids):
         """Keep only members whose derived last_active falls in [from, to]."""
         self.ensure_one()
@@ -413,6 +456,8 @@ class PartnerBroadcast(models.Model):
         count = len(user_ids)
         sample_ids = user_ids[:limit]
         sample = user_model.browse(sample_ids)
+        # One batched SQL for sample last_active (same GREATEST definition as filters).
+        last_active_map = self._last_active_map_for_ids(sample_ids)
         return {
             "count": count,
             "last_active_definition": LAST_ACTIVE_DEFINITION,
@@ -426,6 +471,11 @@ class PartnerBroadcast(models.Model):
                     "tier_id": user.tier_id.id if user.tier_id else False,
                     "phone_masked": self._mask_phone(user.phone),
                     "line_user_id": user.line_user_id or False,
+                    "last_active": (
+                        fields.Datetime.to_string(last_active_map.get(user.id))
+                        if last_active_map.get(user.id)
+                        else False
+                    ),
                 }
                 for user in sample
             ],
