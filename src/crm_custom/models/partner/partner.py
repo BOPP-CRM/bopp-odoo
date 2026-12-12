@@ -286,11 +286,21 @@ class Inventory(models.Model):
             "access_token": token,
         })
 
-        base = get_public_backend_base_url(self.env)
+        httprequest = None
+        try:
+            from odoo.http import request as odoo_request
+
+            if odoo_request and getattr(odoo_request, "httprequest", None):
+                httprequest = odoo_request.httprequest
+        except Exception:  # noqa: BLE001 - request may be unavailable outside HTTP
+            httprequest = None
+
+        base = get_public_backend_base_url(self.env, httprequest=httprequest)
         if not base or not str(base).startswith("https://"):
             raise ValidationError(
                 "อัปโหลดรูปภาพไปยัง S3 ไม่สำเร็จ และไม่สามารถสร้าง URL แบบ https "
-                "สำหรับเก็บรูปในระบบได้ (ตั้งค่า BACKEND_PATH เป็น https://...)"
+                "สำหรับเก็บรูปในระบบได้ (ตั้งค่า BACKEND_PATH เป็น https://... "
+                "หรือให้ web.base.url / reverse-proxy ส่ง X-Forwarded-Proto=https)"
             )
         return f"{base}/api/portal/broadcasts/images/{token}"
 

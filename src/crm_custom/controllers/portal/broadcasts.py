@@ -252,16 +252,17 @@ class PortalBroadcastsController(http.Controller):
         """Serve a locally stored broadcast hero image (S3 fallback).
 
         Unauthenticated on purpose: LINE's servers fetch Flex hero ``url``
-        values directly with no cookies or portal tokens.
+        values directly with no cookies or portal tokens. Uses ``sudo()`` so
+        multi-db / public auth never hides the attachment behind ACLs.
         """
         attachment = request.env["partner"].sudo().find_broadcast_hero_attachment(token)
         if not attachment or not attachment.datas:
             return request.not_found()
         raw = base64.b64decode(attachment.datas)
-        return image_bytes_response(
-            raw,
-            content_type=attachment.mimetype or "image/jpeg",
-        )
+        content_type = (attachment.mimetype or "").strip() or "image/jpeg"
+        if not content_type.startswith("image/"):
+            content_type = "image/jpeg"
+        return image_bytes_response(raw, content_type=content_type)
 
     @http.route("/api/portal/broadcasts", type="http", auth="public", methods=["GET"], csrf=False, cors="*")
     def list_broadcasts(self, **kwargs):
@@ -591,6 +592,7 @@ class PortalBroadcastsController(http.Controller):
 
         reward = payload.get("reward") if isinstance(payload.get("reward"), dict) else {}
         reward_type = (reward.get("type") or "").strip().lower()
+        # Accept both "points" (portal Broadcast) and "point" (member-reward naming).
         if reward_type == "coupon":
             vals["include_coupon"] = True
             vals["include_points"] = False
@@ -602,7 +604,7 @@ class PortalBroadcastsController(http.Controller):
             if not coupon:
                 raise ValidationError("ไม่พบคูปองดังกล่าว")
             vals["coupon_id"] = coupon.id
-        elif reward_type == "points":
+        elif reward_type in ("points", "point"):
             vals["include_points"] = True
             vals["include_coupon"] = False
             vals["point_value"] = float(reward.get("value") or reward.get("point_value") or vals.get("point_value") or 0)

@@ -36,15 +36,33 @@ def is_s3_configured(settings=None):
     )
 
 
-def get_public_backend_base_url(env=None):
+def get_public_backend_base_url(env=None, httprequest=None):
     """Public HTTPS base URL for serving locally stored broadcast hero images.
 
-    Prefer ``BACKEND_PATH`` (deployment public API origin). Fall back to
-    ``web.base.url``. LINE Flex hero URLs must be ``https://``.
+    Prefer ``BACKEND_PATH`` (deployment public API origin). Fall back to the
+    current HTTP request (``X-Forwarded-Proto`` / ``X-Forwarded-Host`` /
+    ``url_root``), then ``web.base.url``. LINE Flex hero URLs must be ``https://``.
     """
     backend = (os.getenv("BACKEND_PATH") or "").rstrip("/")
     if backend:
         return backend
+
+    if httprequest is not None:
+        forwarded_proto = (httprequest.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
+        forwarded_host = (httprequest.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+        host = forwarded_host or (httprequest.headers.get("Host") or "").strip()
+        scheme = forwarded_proto or (getattr(httprequest, "scheme", None) or "https")
+        # TLS is usually terminated at the ingress; prefer https for public hosts.
+        if scheme == "http" and host and not host.startswith(("localhost", "127.0.0.1")):
+            scheme = "https"
+        if host:
+            return f"{scheme}://{host}".rstrip("/")
+        url_root = (getattr(httprequest, "url_root", None) or "").rstrip("/")
+        if url_root:
+            if url_root.startswith("http://") and "localhost" not in url_root and "127.0.0.1" not in url_root:
+                url_root = "https://" + url_root[len("http://"):]
+            return url_root
+
     if env is not None:
         base = (
             env["ir.config_parameter"].sudo().get_param("web.base.url") or ""
